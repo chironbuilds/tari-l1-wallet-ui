@@ -1,0 +1,807 @@
+// The vault protocol driver. Pure of React and of the DOM so it can be tested headlessly.
+//
+// Trust model: the relay is an untrusted mailbox. Nothing read from it is acted on until the WASM
+// signer has verified it cryptographically (commitment signatures, DH proofs, the proposal against
+// the session terms, the recipient's receipt). The only decisions the relay can influence are
+// liveness ones: whether and when a step happens.
+import type * as Wasm from "@chironbuilder/tari-l1-wasm";
+import { importSecretKey, newSecretKey, randomHex, sha256OfHex } from "./crypto";
+import type { VaultRelay } from "./relay";
+import { bindMessage } from "./membership";
+
+export type WasmModule = typeof Wasm;
+export type Signer = InstanceType<WasmModule["WasmVaultSigner"]>;
+
+export const POLICY_KIND = "outruna-tari-vault-policy-v1";
+
+export interface MemberInfo {
+  publicKeyHex: string;
+  label: string;
+  /** The relay slot (invite number) this member joined through. */
+  slot: number;
+  fingerprint: string;
+}
+
+export interface Setup {
+  /** Members in protocol order: ascending public key. Index here is the policy member index. */
+  members: MemberInfo[];
+  joined: number;
+  proofs: number;
+  /** The full, proof-carrying policy record once every member has confirmed. */
+  record: string | null;
+  /** Slots whose enrolment proof is already published. */
+  proofSlots: number[];
+  /** True while the vault key has not reached this member yet (the creator publishes it). */
+  waitingForKey?: boolean;
+}
+
+interface PubItem { publicKeyHex: string; label: string; bind?: SigJson }
+type SigJson = { nonceHex: string; signatureHex: string };
+
+const slotKey = (prefix: string, slot: number, leaf: string) => `${prefix}/slot${slot}/${leaf}`;
+
+/**
+ * `addresses` are the members the creator listed. A member's key is accepted only with a signature
+ * from that member's own address key, so nobody (the creator included) can seat a key of their own
+ * choosing in someone else's place.
+ */
+export async function readSetup(
+  wasm: WasmModule,
+  relay: VaultRelay,
+  m: number,
+  n: number,
+  network: string,
+  addresses: string[],
+): Promise<Setup> {
+  const items = await relay.items("setup/");
+  const pubs: { slot: number; pub: PubItem }[] = [];
+  const proofs = new Map<number, SigJson>();
+  for (const [key, value] of Object.entries(items)) {
+    const match = /^setup\/slot(\d+)\/(pub|proof)$/.exec(key);
+    if (!match) continue;
+    const slot = Number(match[1]);
+    if (slot >= n) continue;
+    if (match[2] === "pub") {
+      const pub = value as PubItem;
+      if (typeof pub?.publicKeyHex === "string" && /^[0-9a-f]{64}$/.test(pub.publicKeyHex) && boundTo(wasm, relay.vid, addresses[slot], slot, pub)) {
+        pubs.push({ slot, pub });
+      }
+    } else {
+      proofs.set(slot, value as SigJson);
+    }
+  }
+  pubs.sort((a, b) => (a.pub.publicKeyHex < b.pub.publicKeyHex ? -1 : 1));
+  const members: MemberInfo[] = pubs.map(({ slot, pub }) => ({
+    publicKeyHex: pub.publicKeyHex,
+    label: String(pub.label ?? "").slice(0, 40),
+    slot,
+    fingerprint: fingerprintOf(wasm, pub.publicKeyHex),
+  }));
+  let record: string | null = null;
+  const distinct = new Set(members.map((x) => x.publicKeyHex)).size === members.length;
+  if (members.length === n && distinct && members.every((x) => proofs.has(x.slot))) {
+    record = JSON.stringify({
+      kind: POLICY_KIND,
+      network,
+      threshold: m,
+      members: members.map((x) => ({ publicKeyHex: x.publicKeyHex })),
+      proofs: members.map((x) => proofs.get(x.slot)),
+    });
+  }
+  return { members, joined: members.length, proofs: proofs.size, record, proofSlots: [...proofs.keys()] };
+}
+
+function boundTo(wasm: WasmModule, vid: string, address: string | undefined, slot: number, pub: PubItem): boolean {
+  const b = pub.bind;
+  if (!address || !b || !/^[0-9a-f]{64}$/.test(String(b.nonceHex)) || !/^[0-9a-f]{64}$/.test(String(b.signatureHex))) return false;
+  try {
+    return wasm.verifyVaultMember(address, "bind", bindMessage(vid, slot, pub.publicKeyHex), b.nonceHex, b.signatureHex);
+  } catch {
+    return false;
+  }
+}
+
+/** A short, stable identifier for comparing keys out of band (matches the signer's own). */
+export function fingerprintOf(_wasm: WasmModule, publicKeyHex: string): string {
+  // Same construction as the signer's `fingerprint`: first 8 hex of blake2b-256(public key bytes).
+  return _wasm.blake2b256Hex(hexBytes(publicKeyHex)).slice(0, 8);
+}
+
+function hexBytes(hex: string): Uint8Array {
+  const out = new Uint8Array(hex.length / 2);
+  for (let i = 0; i < out.length; i++) out[i] = parseInt(hex.slice(i * 2, i * 2 + 2), 16);
+  return out;
+}
+
+export async function postMyPub(
+  relay: VaultRelay,
+  token: string,
+  slot: number,
+  signer: Signer,
+  label: string,
+  bind: SigJson,
+) {
+  await relay.put(slotKey("setup", slot, "pub"), token, { publicKeyHex: signer.publicKeyHex, label: label.slice(0, 40), bind });
+}
+
+/** Published once every member's key has been checked against their address. */
+export async function postMyProof(relay: VaultRelay, token: string, slot: number, signer: Signer, setup: Setup, m: number) {
+  const proof = JSON.parse(signer.enrollmentProof(JSON.stringify(setup.members.map((x) => x.publicKeyHex)), m)) as SigJson;
+  await relay.put(slotKey("setup", slot, "proof"), token, proof);
+}
+
+/** Verifies the finished record (every proof of possession) and binds the signer to its slot. */
+export function bindSigner(signer: Signer, setup: Setup): number {
+  if (!setup.record) throw new Error("the group is not complete yet");
+  const index = setup.members.findIndex((x) => x.publicKeyHex === signer.publicKeyHex);
+  if (index < 0) throw new Error("your key is not part of this group");
+  signer.bind(setup.record, index);
+  return index;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Deposits
+
+export interface Deposit {
+  id: string;
+  outputJson: string;
+  inputMaskHex: string;
+  valueMicro: string;
+  fundedAt: number;
+  /** The funding transaction's kernel signature or any note the funder wants to attach. */
+  note?: string;
+}
+
+export async function postDeposit(relay: VaultRelay, token: string, deposit: Omit<Deposit, "id">): Promise<Deposit> {
+  const id = randomHex(8);
+  const full: Deposit = { id, ...deposit };
+  await relay.put(`dep/${id}`, token, full);
+  return full;
+}
+
+export async function listDeposits(relay: VaultRelay): Promise<Deposit[]> {
+  const items = await relay.items("dep/");
+  return Object.values(items)
+    .map((v) => v as Deposit)
+    .filter((d) => d && typeof d.id === "string" && typeof d.outputJson === "string" && /^[0-9a-f]{64}$/.test(d.inputMaskHex))
+    .sort((a, b) => a.fundedAt - b.fundedAt);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Sweeps
+
+export interface SweepMeta {
+  sid: string;
+  depositId: string;
+  /** The session JSON every signer will be shown and sign; terms are read from here, nowhere else. */
+  session: string;
+  /** Secret assembler nonces: group secret, readable only with the vault key. */
+  nonces: string;
+  receiptKey: string;
+  createdBy: number;
+  createdAt: number;
+}
+
+export interface SessionTerms {
+  recipient: string;
+  amountMicro: bigint;
+  feeMicro: bigint;
+  /** Returned to the vault as a new deposit (0 when the whole deposit is paid out). */
+  changeMicro: bigint;
+  quorum: number[];
+  attemptHex: string;
+  network: string;
+  /** The payment goes ahead without the recipient wallet's receipt (part of the signed session). */
+  receiptWaived: boolean;
+}
+
+export function parseTerms(session: string): SessionTerms {
+  const s = JSON.parse(session) as Record<string, unknown>;
+  return {
+    recipient: String(s.recipient),
+    amountMicro: BigInt(String(s.amountMicro)),
+    feeMicro: BigInt(String(s.feeMicro)),
+    changeMicro: s.changeMicro === undefined ? 0n : BigInt(String(s.changeMicro)),
+    quorum: (s.quorum as number[]).map(Number),
+    attemptHex: String(s.attemptHex),
+    network: String(s.network),
+    receiptWaived: s.receiptWaived === true,
+  };
+}
+
+export interface RecipientLink {
+  vid: string;
+  sid: string;
+  /** Lets the recipient (and nobody else) write the receipt. */
+  receiptToken: string;
+  /** Decrypts the payment request the recipient is asked to confirm. */
+  receiptKey: string;
+}
+
+export interface NewSweepParams {
+  deposit: Deposit;
+  recipient: string;
+  amountMicro: bigint;
+  feeMicro: bigint;
+  /** Policy member indexes of the signers, any `m` of them, ascending. */
+  quorum: number[];
+}
+
+export interface VaultCtx {
+  wasm: WasmModule;
+  relay: VaultRelay;
+  vid: string;
+  network: string;
+  m: number;
+  n: number;
+  slot: number;
+  token: string;
+  signer: Signer;
+  setup: Setup;
+  myIndex: number;
+  tipHeight: () => Promise<number>;
+  submit: (txJson: string) => Promise<{ accepted: boolean; result: string }>;
+  /** The sweep the signer's in-memory round state belongs to. Signer state cannot survive a reload. */
+  activeSid?: string;
+}
+
+/** Builds the signing session for a payment and its secret nonces, without writing anything. */
+function buildSession(ctx: VaultCtx, p: NewSweepParams, sid: string, receiptKey: string, waiveReceipt = false): SweepMeta {
+  if (!ctx.setup.record) throw new Error("the group is not complete yet");
+  const attempt = randomHex(32);
+  const deposit = BigInt(p.deposit.valueMicro);
+  if (p.amountMicro <= 0n || p.feeMicro <= 0n || p.amountMicro + p.feeMicro > deposit) {
+    throw new Error("the payment and fee are larger than the deposit");
+  }
+  const changeMicro = deposit - p.amountMicro - p.feeMicro;
+  const assembler = ctx.wasm.WasmVaultAssembler.withChange(
+    ctx.setup.record,
+    JSON.stringify(p.quorum),
+    attempt,
+    p.deposit.outputJson,
+    p.recipient,
+    p.amountMicro,
+    p.feeMicro,
+    changeMicro,
+  );
+  let session: string;
+  let nonces: string;
+  try {
+    if (waiveReceipt) assembler.waiveReceipt();
+    session = assembler.sessionJson();
+    nonces = assembler.exportNonces();
+  } finally {
+    assembler.free();
+  }
+  return { sid, depositId: p.deposit.id, session, nonces, receiptKey, createdBy: ctx.slot, createdAt: Date.now() };
+}
+
+export async function createSweep(ctx: VaultCtx, p: NewSweepParams): Promise<{ sid: string; link: RecipientLink }> {
+  const sid = randomHex(8);
+  const receiptToken = randomHex(32);
+  const receiptKey = newSecretKey();
+  const meta = buildSession(ctx, p, sid, receiptKey);
+  // The receipt authority is registered first so the recipient can answer as soon as a proposal exists.
+  await ctx.relay.putRaw(`r/${sid}/auth`, ctx.token, await sha256OfHex(receiptToken));
+  await ctx.relay.put(`sweep/${sid}/meta`, ctx.token, meta);
+  return { sid, link: { vid: ctx.vid, sid, receiptToken, receiptKey } };
+}
+
+export type Phase =
+  | "collecting"
+  | "revealing"
+  | "proposing"
+  | "awaiting-receipt"
+  | "review"
+  | "signing"
+  | "assembling"
+  | "ready"
+  | "published"
+  | "cancelled";
+
+export interface SweepView {
+  sid: string;
+  meta: SweepMeta;
+  terms: SessionTerms;
+  phase: Phase;
+  /** Per quorum position, in quorum order. */
+  commits: (string | null)[];
+  reveals: (string | null)[];
+  gates: (string | null)[];
+  partials: (string | null)[];
+  proposal: string | null;
+  receipt: string | null;
+  finalTx: string | null;
+  published: { accepted: boolean; result: string; at: number } | null;
+  /** Position of this member in the quorum, or null if it is not a signer for this sweep. */
+  myPosition: number | null;
+  mine: { committed: boolean; revealed: boolean; approved: boolean; signed: boolean };
+  /** True when this browser holds the signer's in-memory round state for the sweep. */
+  live: boolean;
+}
+
+const asString = (v: unknown): string | null => (typeof v === "string" ? v : v == null ? null : JSON.stringify(v));
+
+/** Items are stored as parsed JSON; the wasm API takes JSON text. */
+const text = (v: unknown): string | null => (v == null ? null : typeof v === "string" ? v : JSON.stringify(v));
+
+export async function listSweepIds(relay: VaultRelay): Promise<string[]> {
+  const raw = await relay.rawItems("sweep/");
+  const ids = new Set<string>();
+  for (const key of Object.keys(raw)) {
+    const match = /^sweep\/([0-9a-f]{16})\/meta$/.exec(key);
+    if (match) ids.add(match[1]);
+  }
+  return [...ids];
+}
+
+export async function readSweep(ctx: VaultCtx, sid: string): Promise<SweepView | null> {
+  const items = await ctx.relay.items(`sweep/${sid}/`);
+  const meta = items[`sweep/${sid}/meta`] as SweepMeta | undefined;
+  if (!meta || meta.sid !== sid) return null;
+  const terms = parseTerms(meta.session);
+  const slots = terms.quorum.map((index) => ctx.setup.members[index]?.slot);
+  if (slots.some((s) => s === undefined)) return null;
+  const at = (leaf: string) => slots.map((slot) => text(items[`sweep/${sid}/slot${slot}/${leaf}`]));
+  const commits = at("commit");
+  const reveals = at("reveal");
+  const gates = at("gate");
+  const partials = at("partial");
+  const proposal = text(items[`sweep/${sid}/proposal`]);
+  const finalTx = text(items[`sweep/${sid}/final`]);
+
+  const receiptCrypto = await importSecretKey(meta.receiptKey);
+  const receipt = proposal ? text(await ctx.relay.get(`r/${sid}/receipt`, receiptCrypto)) : null;
+
+  let published: SweepView["published"] = null;
+  for (const [key, value] of Object.entries(items)) {
+    if (!key.startsWith(`sweep/${sid}/pub-`)) continue;
+    const p = value as { accepted: boolean; result: string; at: number };
+    if (p?.accepted) published = p;
+    else if (!published) published = { ...p, accepted: false };
+  }
+
+  const full = (xs: (string | null)[]) => xs.every((x) => x !== null);
+  let phase: Phase = "collecting";
+  if (published?.accepted) phase = "published";
+  else if (finalTx) phase = "ready";
+  else if (full(partials)) phase = "assembling";
+  else if (full(gates)) phase = "signing";
+  else if (proposal && (receipt || terms.receiptWaived)) phase = "review";
+  else if (proposal) phase = "awaiting-receipt";
+  else if (full(reveals)) phase = "proposing";
+  else if (full(commits)) phase = "revealing";
+
+  // A cancel record only counts while nothing irrevocable exists: once the fully signed transaction
+  // has been assembled it could still be broadcast by anyone holding it, so it is not shown as cancelled.
+  if (items[`sweep/${sid}/cancel`] && !finalTx && !published?.accepted) phase = "cancelled";
+
+  const myPosition = terms.quorum.indexOf(ctx.myIndex);
+  const pos = myPosition >= 0 ? myPosition : null;
+  return {
+    sid,
+    meta,
+    terms,
+    phase,
+    commits,
+    reveals,
+    gates,
+    partials,
+    proposal,
+    receipt,
+    finalTx,
+    published,
+    myPosition: pos,
+    mine: {
+      committed: pos !== null && commits[pos] !== null,
+      revealed: pos !== null && reveals[pos] !== null,
+      approved: pos !== null && gates[pos] !== null,
+      signed: pos !== null && partials[pos] !== null,
+    },
+    live: ctx.activeSid === sid,
+  };
+}
+
+export interface AdvanceOptions {
+  /** The member pressed "join": start (or continue) signing this sweep. Never implied. */
+  join?: boolean;
+  /** The member read the reviewed terms and pressed "approve". Never implied. */
+  approve?: boolean;
+  /**
+   * With `approve`: the terms the member agreed to. The signer's own review of the proposal must match
+   * them exactly or nothing is approved; this is what lets "approve" be one click.
+   */
+  expect?: { recipient: string; amountMicro: bigint; feeMicro: bigint };
+  /** Help finish the sweep: build the proposal, assemble the final transaction. */
+  assemble?: boolean;
+  /** Broadcast the finished transaction. */
+  publish?: boolean;
+}
+
+/** A deposit by id: either recorded on the relay, or the change of an earlier published payment. */
+export async function resolveDeposit(ctx: VaultCtx, depositId: string): Promise<Deposit | null> {
+  if (!depositId.startsWith("chg-")) return ctx.relay.get<Deposit>(`dep/${depositId}`);
+  const parent = await readSweep(ctx, depositId.slice(4));
+  return parent ? changeDepositOf(ctx, parent) : null;
+}
+
+/** The change of a payment as a new vault deposit; only once that payment was accepted by the network. */
+export function changeDepositOf(ctx: VaultCtx, view: SweepView): Deposit | null {
+  if (view.terms.changeMicro === 0n || view.phase !== "published" || !view.finalTx) return null;
+  const asm = ctx.wasm.WasmVaultAssembler.restore(ctx.setup.record!, view.meta.session, view.meta.nonces);
+  try {
+    const out = asm.changeDeposit(view.finalTx);
+    if (!out) return null;
+    const parsed = JSON.parse(out) as { outputJson: string; inputMaskHex: string; valueMicro: string };
+    return { id: `chg-${view.sid}`, outputJson: parsed.outputJson, inputMaskHex: parsed.inputMaskHex, valueMicro: parsed.valueMicro, fundedAt: view.published?.at ?? view.meta.createdAt, note: "change" };
+  } finally {
+    asm.free();
+  }
+}
+
+async function depositFor(ctx: VaultCtx, view: SweepView): Promise<Deposit> {
+  const dep = await resolveDeposit(ctx, view.meta.depositId);
+  if (!dep) throw new Error("the deposit for this payment is missing");
+  return dep;
+}
+
+function restoreAssembler(ctx: VaultCtx, view: SweepView, dep: Deposit) {
+  const asm = ctx.wasm.WasmVaultAssembler.restore(ctx.setup.record!, view.meta.session, view.meta.nonces);
+  asm.importInputMask(dep.inputMaskHex);
+  return asm;
+}
+
+/** The terms a signer is about to approve, as derived by the wasm from the proposal itself. */
+export async function reviewTerms(ctx: VaultCtx, view: SweepView) {
+  if (!view.proposal) return null;
+  const dep = await depositFor(ctx, view);
+  ctx.signer.importInputMask(dep.inputMaskHex);
+  return JSON.parse(ctx.signer.review(view.meta.session, view.proposal)) as {
+    recipient: string;
+    amountMicro: string;
+    feeMicro: string;
+    quorum: number[];
+    sessionIdHex: string;
+    inputHashHex: string;
+  };
+}
+
+/**
+ * Performs every step this member is currently allowed to take and returns the refreshed view.
+ * Idempotent: safe to call on a timer. Consent steps only run when the matching option is set.
+ */
+/** Marks a payment as cancelled for every member. Refused once the signed transaction exists. */
+export async function cancelSweep(ctx: VaultCtx, sid: string): Promise<void> {
+  const view = await readSweep(ctx, sid);
+  if (!view && !(await readRequest(ctx, sid))) throw new Error("this payment does not exist in this vault");
+  if (view && (view.finalTx || view.phase === "published")) throw new Error("this payment is already fully signed and cannot be cancelled");
+  await ctx.relay.put(`sweep/${sid}/cancel`, ctx.token, { by: ctx.slot, at: Date.now() });
+  if (ctx.activeSid === sid) {
+    ctx.activeSid = undefined;
+    ctx.signer.bind(ctx.setup.record!, ctx.myIndex); // drops any in-flight round state and its nonces
+  }
+}
+
+export async function advanceSweep(ctx: VaultCtx, sid: string, opts: AdvanceOptions = {}): Promise<SweepView> {
+  let view = await readSweep(ctx, sid);
+  if (!view) throw new Error("this payment does not exist in this vault");
+  if (view.phase === "cancelled") return view;
+  const dep = await depositFor(ctx, view);
+  const slotOf = (position: number) => ctx.setup.members[view!.terms.quorum[position]].slot;
+  const pos = view.myPosition;
+
+  // 1. Join: commit to this round's nonces.
+  if (opts.join && pos !== null && !view.mine.committed && !view.live) {
+    ctx.signer.bind(ctx.setup.record!, ctx.myIndex); // fresh, idle signer for a new round
+    ctx.signer.importInputMask(dep.inputMaskHex);
+    const commitment = ctx.signer.beginRound(view.meta.session);
+    ctx.activeSid = sid;
+    await ctx.relay.put(slotKey(`sweep/${sid}`, ctx.slot, "commit"), ctx.token, JSON.parse(commitment));
+    view = (await readSweep(ctx, sid))!;
+  }
+  const live = ctx.activeSid === sid;
+
+  // 2. Everyone committed: reveal.
+  if (live && pos !== null && view.mine.committed && !view.mine.revealed && view.commits.every((c) => c !== null)) {
+    const reveal = ctx.signer.reveal(`[${view.commits.join(",")}]`);
+    await ctx.relay.put(slotKey(`sweep/${sid}`, ctx.slot, "reveal"), ctx.token, JSON.parse(reveal));
+    view = (await readSweep(ctx, sid))!;
+  }
+
+  // 3. Everyone revealed: any group member can build the single proposal (first writer wins).
+  if (opts.assemble && !view.proposal && view.reveals.every((r) => r !== null)) {
+    const asm = restoreAssembler(ctx, view, dep);
+    try {
+      const proposal = asm.propose(`[${view.reveals.join(",")}]`, `[${view.commits.join(",")}]`);
+      await ctx.relay.put(`sweep/${sid}/proposal`, ctx.token, proposal);
+    } finally {
+      asm.free();
+    }
+    view = (await readSweep(ctx, sid))!;
+  }
+
+  // 4. A proposal exists: publish the payment request for the recipient, derived from it.
+  if (opts.assemble && view.proposal && !view.terms.receiptWaived) {
+    const receiptCrypto = await importSecretKey(view.meta.receiptKey);
+    if (!(await ctx.relay.get(`sweep/${sid}/req`, receiptCrypto))) {
+      const asm = restoreAssembler(ctx, view, dep);
+      try {
+        await ctx.relay.put(
+          `sweep/${sid}/req`,
+          ctx.token,
+          {
+            sessionIdHex: asm.reviewSessionId(view.proposal, dep.inputMaskHex),
+            outputJson: asm.recipientOutput(view.proposal),
+            recipient: view.terms.recipient,
+            amountMicro: view.terms.amountMicro.toString(),
+          },
+          receiptCrypto,
+        );
+      } finally {
+        asm.free();
+      }
+    }
+  }
+
+  // 5. Approve (explicit consent), once the recipient's receipt is in.
+  const receiptOk = !!view.receipt || view.terms.receiptWaived;
+  if (opts.approve && live && pos !== null && view.mine.revealed && !view.mine.approved && view.proposal && receiptOk) {
+    if (opts.expect) {
+      const seen = await reviewTerms(ctx, view);
+      if (
+        !seen ||
+        seen.recipient !== opts.expect.recipient ||
+        BigInt(seen.amountMicro) !== opts.expect.amountMicro ||
+        BigInt(seen.feeMicro) !== opts.expect.feeMicro
+      ) {
+        throw new Error("This payment differs from what was requested, so it was not approved.");
+      }
+    }
+    ctx.signer.importInputMask(dep.inputMaskHex);
+    const gate = ctx.signer.approve(view.proposal, view.receipt ?? "", `[${view.reveals.join(",")}]`);
+    await ctx.relay.put(slotKey(`sweep/${sid}`, ctx.slot, "gate"), ctx.token, JSON.parse(gate));
+    view = (await readSweep(ctx, sid))!;
+  }
+
+  // 6. All gates in: contribute the partial signature.
+  if (live && pos !== null && view.mine.approved && !view.mine.signed && view.gates.every((g) => g !== null)) {
+    const partial = ctx.signer.sign(`[${view.gates.join(",")}]`);
+    await ctx.relay.put(slotKey(`sweep/${sid}`, ctx.slot, "partial"), ctx.token, JSON.parse(partial));
+    view = (await readSweep(ctx, sid))!;
+  }
+
+  // 7. All partials in: anyone assembles the final transaction.
+  if (opts.assemble && !view.finalTx && view.proposal && receiptOk && view.partials.every((p) => p !== null)) {
+    const asm = restoreAssembler(ctx, view, dep);
+    try {
+      const tx = asm.finalize(
+        view.proposal,
+        view.receipt ?? "",
+        `[${view.gates.join(",")}]`,
+        `[${view.partials.join(",")}]`,
+        `[${view.reveals.join(",")}]`,
+        `[${view.commits.join(",")}]`,
+        BigInt(await ctx.tipHeight()),
+      );
+      await ctx.relay.put(`sweep/${sid}/final`, ctx.token, tx);
+    } finally {
+      asm.free();
+    }
+    view = (await readSweep(ctx, sid))!;
+  }
+
+  // 8. Broadcast. The wasm re-validates the transaction against the policy before it leaves.
+  if (opts.publish && view.finalTx && !view.published?.accepted) {
+    ctx.wasm.WasmVaultAssembler.validateFinal(ctx.setup.record!, view.finalTx, BigInt(await ctx.tipHeight()));
+    const out = await ctx.submit(view.finalTx);
+    await ctx.relay.put(`sweep/${sid}/pub-${randomHex(4)}`, ctx.token, { accepted: out.accepted, result: out.result, at: Date.now() });
+    view = (await readSweep(ctx, sid))!;
+  }
+  return view;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Payment requests: "any m of n". A member proposes a payment; every member who agrees joins; the
+// first m to join become the signing group. No one has to guess who will sign in advance.
+
+export interface PaymentTerms {
+  pid: string;
+  depositId: string;
+  recipient: string;
+  amountMicro: string;
+  feeMicro: string;
+  receiptKey: string;
+  /** Only set when the requester wants the recipient wallet to confirm first (off by default). */
+  requireReceipt?: boolean;
+  createdBy: number;
+  createdAt: number;
+}
+
+export interface RequestView {
+  pid: string;
+  terms: PaymentTerms;
+  /** Members who joined, earliest first. Their join order decides who signs. */
+  joins: { index: number; slot: number; at: number }[];
+  cancelled: boolean;
+  hasSession: boolean;
+  iJoined: boolean;
+}
+
+export async function createPaymentRequest(
+  ctx: VaultCtx,
+  p: { deposit: Deposit; recipient: string; amountMicro: bigint; feeMicro: bigint; requireReceipt?: boolean },
+): Promise<{ pid: string; link: RecipientLink }> {
+  const deposit = BigInt(p.deposit.valueMicro);
+  if (p.amountMicro <= 0n || p.feeMicro <= 0n || p.amountMicro + p.feeMicro > deposit) {
+    throw new Error("the payment and fee are larger than the deposit");
+  }
+  const pid = randomHex(8);
+  const receiptToken = randomHex(32);
+  const receiptKey = newSecretKey();
+  const terms: PaymentTerms = {
+    pid,
+    depositId: p.deposit.id,
+    recipient: p.recipient,
+    amountMicro: p.amountMicro.toString(),
+    feeMicro: p.feeMicro.toString(),
+    receiptKey,
+    ...(p.requireReceipt ? { requireReceipt: true } : {}),
+    createdBy: ctx.slot,
+    createdAt: Date.now(),
+  };
+  await ctx.relay.putRaw(`r/${pid}/auth`, ctx.token, await sha256OfHex(receiptToken));
+  await ctx.relay.put(`pay/${pid}/terms`, ctx.token, terms);
+  return { pid, link: { vid: ctx.vid, sid: pid, receiptToken, receiptKey } };
+}
+
+export async function readRequest(ctx: VaultCtx, pid: string): Promise<RequestView | null> {
+  const items = await ctx.relay.items(`pay/${pid}/`);
+  const terms = items[`pay/${pid}/terms`] as PaymentTerms | undefined;
+  if (!terms || terms.pid !== pid) return null;
+  const joins: RequestView["joins"] = [];
+  for (const [key, value] of Object.entries(items)) {
+    const match = /^pay\/[0-9a-f]{16}\/join\/slot(\d+)$/.exec(key);
+    if (!match) continue;
+    const slot = Number(match[1]);
+    const index = ctx.setup.members.findIndex((m) => m.slot === slot);
+    if (index < 0) continue;
+    joins.push({ index, slot, at: Number((value as { at?: number })?.at ?? 0) });
+  }
+  joins.sort((a, b) => a.at - b.at || a.slot - b.slot);
+  const swept = await ctx.relay.items(`sweep/${pid}/`);
+  return {
+    pid,
+    terms,
+    joins,
+    cancelled: !!swept[`sweep/${pid}/cancel`],
+    hasSession: !!swept[`sweep/${pid}/meta`],
+    iJoined: joins.some((j) => j.slot === ctx.slot),
+  };
+}
+
+/** The member agrees to take part in signing this payment. This is not approval of the terms. */
+export async function joinPayment(ctx: VaultCtx, pid: string): Promise<void> {
+  await ctx.relay.put(`pay/${pid}/join/slot${ctx.slot}`, ctx.token, { at: Date.now() });
+}
+
+/**
+ * Once m members have joined, creates the signing session for the first m of them. Any member's
+ * client may do this; the session is stored write-once under the payment id, so concurrent attempts
+ * collapse to a single winner. Returns true if this call created it.
+ */
+export async function ensureSession(ctx: VaultCtx, pid: string): Promise<boolean> {
+  const req = await readRequest(ctx, pid);
+  if (!req || req.cancelled || req.hasSession || req.joins.length < ctx.m) return false;
+  const deposit = await resolveDeposit(ctx, req.terms.depositId);
+  if (!deposit) throw new Error("the deposit for this payment is missing");
+  const quorum = req.joins
+    .slice(0, ctx.m)
+    .map((j) => j.index)
+    .sort((a, b) => a - b);
+  const meta = buildSession(
+    ctx,
+    {
+      deposit,
+      recipient: req.terms.recipient,
+      amountMicro: BigInt(req.terms.amountMicro),
+      feeMicro: BigInt(req.terms.feeMicro),
+      quorum,
+    },
+    pid,
+    req.terms.receiptKey,
+    req.terms.requireReceipt !== true,
+  );
+  return ctx.relay.put(`sweep/${pid}/meta`, ctx.token, meta);
+}
+
+export interface PaymentSummary {
+  id: string;
+  depositId: string;
+  recipient: string;
+  amountMicro: bigint;
+  feeMicro: bigint;
+  changeMicro: bigint;
+  createdAt: number;
+  phase: Phase | "gathering";
+  sweep: SweepView | null;
+  request: RequestView | null;
+}
+
+export async function listPaymentIds(relay: VaultRelay): Promise<string[]> {
+  const raw = await relay.rawItems("");
+  const ids = new Set<string>();
+  for (const key of Object.keys(raw)) {
+    const match = /^(?:pay\/([0-9a-f]{16})\/terms|sweep\/([0-9a-f]{16})\/meta)$/.exec(key);
+    if (match) ids.add(match[1] ?? match[2]);
+  }
+  return [...ids];
+}
+
+export async function readPayment(ctx: VaultCtx, id: string): Promise<PaymentSummary | null> {
+  const [request, sweep] = await Promise.all([readRequest(ctx, id), readSweep(ctx, id)]);
+  if (sweep) {
+    return {
+      id,
+      depositId: sweep.meta.depositId,
+      recipient: sweep.terms.recipient,
+      amountMicro: sweep.terms.amountMicro,
+      feeMicro: sweep.terms.feeMicro,
+      changeMicro: sweep.terms.changeMicro,
+      createdAt: sweep.meta.createdAt,
+      phase: sweep.phase,
+      sweep,
+      request,
+    };
+  }
+  if (!request) return null;
+  const deposit = await resolveDeposit(ctx, request.terms.depositId);
+  const amount = BigInt(request.terms.amountMicro);
+  const fee = BigInt(request.terms.feeMicro);
+  return {
+    id,
+    depositId: request.terms.depositId,
+    recipient: request.terms.recipient,
+    amountMicro: amount,
+    feeMicro: fee,
+    changeMicro: deposit ? BigInt(deposit.valueMicro) - amount - fee : 0n,
+    createdAt: request.terms.createdAt,
+    phase: request.cancelled ? "cancelled" : "gathering",
+    sweep: null,
+    request,
+  };
+}
+
+// ---------------------------------------------------------------------------------------------
+// Recipient side
+
+export interface PaymentRequest {
+  sessionIdHex: string;
+  outputJson: string;
+  recipient: string;
+  amountMicro: string;
+}
+
+export async function readPaymentRequest(
+  relay: VaultRelay,
+  link: RecipientLink,
+): Promise<{ request: PaymentRequest | null; confirmed: boolean }> {
+  const key = await importSecretKey(link.receiptKey);
+  const request = await relay.get<PaymentRequest>(`sweep/${link.sid}/req`, key);
+  const confirmed = (await relay.get(`r/${link.sid}/receipt`, key)) !== null;
+  return { request, confirmed };
+}
+
+/** The recipient's wallet signs the receipt. `confirm` is `WasmWallet.confirmVaultRecipient`. */
+export async function confirmPayment(
+  relay: VaultRelay,
+  link: RecipientLink,
+  request: PaymentRequest,
+  confirm: (sessionIdHex: string, recipient: string, outputJson: string, amountMicro: bigint) => string,
+): Promise<void> {
+  const key = await importSecretKey(link.receiptKey);
+  const receipt = JSON.parse(confirm(request.sessionIdHex, request.recipient, request.outputJson, BigInt(request.amountMicro)));
+  await relay.put(`r/${link.sid}/receipt`, link.receiptToken, receipt, key);
+}
+
+// Re-exports used by the UI.
+export { asString };

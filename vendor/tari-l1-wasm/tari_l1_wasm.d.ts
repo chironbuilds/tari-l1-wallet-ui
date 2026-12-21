@@ -283,6 +283,169 @@ export class WasmTxBuilder {
 }
 
 /**
+ * Coordinator-side state: holds one-time mask nonces and assembles the final transaction.
+ */
+export class WasmVaultAssembler {
+    free(): void;
+    [Symbol.dispose](): void;
+    /**
+     * The new vault deposit created by a finished sweep's change output, as
+     * `{outputJson, inputMaskHex, valueMicro}`, or nothing if the sweep had no change. The output
+     * is verified to be locked to this policy and to open to the session's change terms.
+     */
+    changeDeposit(transaction_json: string): string | undefined;
+    /**
+     * The secret mask nonces for `restore`. Treat as a group secret (see `MaskNonces::to_hex`).
+     */
+    exportNonces(): string;
+    /**
+     * Verifies partials and assembles a validated transaction. Consumes the mask nonces.
+     */
+    finalize(proposal_json: string, receipt_json: string, gates_json: string, partials_json: string, reveals_json: string, commitments_json: string, height: bigint): string;
+    /**
+     * Imports the vault input commitment mask. Stays inside this object.
+     */
+    importInputMask(mask_hex: string): void;
+    /**
+     * Creates a sweep session and binds the one-time mask nonces inside this object.
+     */
+    constructor(policy_record: string, quorum_json: string, attempt_hex: string, input_json: string, recipient: string, amount_micro: bigint, fee_micro: bigint);
+    /**
+     * Builds the proposed sweep from both reveals.
+     */
+    propose(reveals_json: string, commitments_json: string): string;
+    /**
+     * The payment output of a proposal (the one the recipient must confirm), as output JSON.
+     * With change the output order is by commitment, so callers must not assume an index.
+     */
+    recipientOutput(proposal_json: string): string;
+    /**
+     * Rebuilds an assembler for an existing session from its exported secret nonces, so that any
+     * holder of the group's secrets can finish a sweep whose proposer has gone offline. The
+     * nonces must open the mask commitments in the session or the call fails.
+     */
+    static restore(policy_record: string, session_json: string, nonces_json: string): WasmVaultAssembler;
+    /**
+     * Independently recomputes the session id from reviewed proposal bytes.
+     */
+    reviewSessionId(proposal_json: string, input_mask_hex: string): string;
+    /**
+     * Session JSON for the signers. Includes only public mask commitments (and, for a sweep with
+     * change, the change amount and mask, which every member of the group needs).
+     */
+    sessionJson(): string;
+    static validateFinal(record: string, transaction: string, height: bigint): void;
+    /**
+     * Declares that this payment goes ahead without the recipient wallet's receipt. Must be called
+     * before `sessionJson` is shared; it is part of the session id.
+     */
+    waiveReceipt(): void;
+    /**
+     * Like the constructor, but spends only part of the deposit: `amount_micro` goes to the
+     * recipient and `change_micro` returns to the vault as a new deposit. The deposit's value must
+     * be exactly amount + fee + change (the input mask commitment check enforces it).
+     */
+    static withChange(policy_record: string, quorum_json: string, attempt_hex: string, input_json: string, recipient: string, amount_micro: bigint, fee_micro: bigint, change_micro: bigint): WasmVaultAssembler;
+}
+
+/**
+ * Collects wallet inputs and funds a policy-script vault UTXO.
+ */
+export class WasmVaultFundingBuilder {
+    free(): void;
+    [Symbol.dispose](): void;
+    /**
+     * Adds a spendable wallet output to fund the vault.
+     */
+    addInput(input: WasmWalletOutput): void;
+    /**
+     * Returns transaction and deposit JSON, including the input mask needed for future vault spends.
+     */
+    build(): string;
+    /**
+     * Creates a funding builder from a spending wallet and a verified policy record.
+     */
+    constructor(wallet: WasmWallet, policy_record: string);
+    /**
+     * Sets the vault deposit value in micro-Minotari.
+     */
+    withAmount(amount_micro: bigint): void;
+    /**
+     * Sets the total transaction fee in micro-Minotari, not a per-gram rate.
+     */
+    withFee(fee_micro: bigint): void;
+}
+
+/**
+ * Per-signer round state. Nonces stay internal; member secrets can be explicitly exported for backup.
+ */
+export class WasmVaultSigner {
+    free(): void;
+    [Symbol.dispose](): void;
+    /**
+     * Approves the reviewed proposal and produces the TariScript gate signature.
+     */
+    approve(proposal_json: string, receipt_json: string, reveals_json: string): string;
+    /**
+     * Round 1: produce the signing commitment. Idempotent for identical request bytes.
+     */
+    beginRound(session_json: string): string;
+    /**
+     * Binds this signer to a verified policy record and member slot.
+     */
+    bind(policy_record: string, member_index: number): string;
+    /**
+     * Signs a proof of possession over the policy enrollment id.
+     */
+    enrollmentProof(members_json: string, threshold: number): string;
+    /**
+     * Exports the member secret for sealed backup. Do not leave this value in JS state.
+     */
+    exportSecretKeyHex(): string;
+    /**
+     * Restores a member key previously exported for sealed backup only.
+     */
+    static fromSecretKeyHex(network: string, secret: string): WasmVaultSigner;
+    /**
+     * The signer for this wallet in one vault: the key is calculated from the wallet seed and the
+     * vault id, so it can always be re-created from the seed (see `WasmWallet`'s derivation).
+     */
+    static fromWallet(wallet: WasmWallet, vault_id_hex: string): WasmVaultSigner;
+    /**
+     * Imports the vault input commitment mask (deposit record). Stays inside this object.
+     */
+    importInputMask(mask_hex: string): void;
+    /**
+     * Generates an independent member key. The secret stays inside this object.
+     */
+    constructor(network: string);
+    /**
+     * Round 2: open the commitment after both commitments are collected.
+     */
+    reveal(commitments_json: string): string;
+    /**
+     * Independently reviews the proposed sweep. Returns display data only.
+     */
+    review(session_json: string, proposal_json: string): string;
+    /**
+     * Produces the script/metadata partial. Consumes the signer's one-time nonces.
+     */
+    sign(gates_json: string): string;
+    /**
+     * Eight-character key fingerprint for display, not proof of identity.
+     */
+    readonly fingerprint: string;
+    /**
+     * Network this signer is bound to.
+     */
+    readonly network: string;
+    /**
+     * Member public key encoded as compressed Ristretto hex.
+     */
+    readonly publicKeyHex: string;
+}
+
+/**
  * A verified output value and memo, without spending authority. Free the handle after use.
  */
 export class WasmViewedOutput {
@@ -330,10 +493,19 @@ export class WasmWallet {
     free(): void;
     [Symbol.dispose](): void;
     /**
+     * Confirms recipient recovery only; this does not authorize the vault input.
+     */
+    confirmVaultRecipient(session_id_hex: string, recipient_address: string, output_json: string, expected_amount_micro: bigint): string;
+    /**
      * Creates a fresh spendable UTXO handle owned by this wallet (useful for testing flows and
      * self-transfer construction before on-chain confirmation).
      */
     createSelfUtxo(value_micro: bigint): WasmWalletOutput;
+    /**
+     * Creates a vault input: a policy-script UTXO plus the commitment mask for the deposit record.
+     * The returned `inputMaskHex` is a secret — seal it and do not leave it in JS state.
+     */
+    createVaultInput(policy_record: string, value_micro: bigint): string;
     /**
      * Debug: hashes range-proof hex with Tari's domain hasher (matches chain rangeproof_hash).
      */
@@ -386,6 +558,21 @@ export class WasmWallet {
      */
     isOutputMine(commitment_hex: string, encrypted_data_hex: string, sender_offset_pub_hex: string): boolean;
     constructor(network: string);
+    /**
+     * Signs a vault membership message (`purpose` is `item` or `bind`) with the wallet's spend key.
+     */
+    signVaultMember(purpose: string, message: string): string;
+    /**
+     * The member's relay write token for one vault (32 bytes, hex), calculated from the wallet seed
+     * and the vault id. The relay stores only its hash, so it is never handed out and can always be
+     * re-created from the seed.
+     */
+    vaultRelayToken(vault_id_hex: string): string;
+    /**
+     * The shared secret for a payload someone encrypted to this wallet's address with
+     * `vaultWrapSecret`. `ephemeral_pub_hex` is the sender's one-time public key.
+     */
+    vaultUnwrapSecret(ephemeral_pub_hex: string, context: string): string;
     /**
      * Recovers a verified value and memo using the view key; errors if the output is not recoverable.
      * Free the returned handle after use.
@@ -494,3 +681,16 @@ export function openValue(blinding_factor_hex: string, value: bigint, commitment
  * Parses a human-readable Minotari amount string (e.g. "12.345678 T" or "1234567") into micro-Minotari.
  */
 export function parseAmount(s: string): bigint;
+
+/**
+ * Encrypts to an address: returns `{ephemeralPubHex, sharedHex}`. `sharedHex` is a 256-bit secret
+ * only the sender and the address's wallet can compute; use it as a symmetric key for the payload.
+ */
+export function vaultWrapSecret(address: string, context: string): string;
+
+/**
+ * Checks a signature made with `signVaultMember` against an address.
+ */
+export function verifyVaultMember(address: string, purpose: string, message: string, nonce_hex: string, signature_hex: string): boolean;
+
+export function verifyVaultRecipientConfirmation(network: string, address: string, session_id_hex: string, output_hash_hex: string, amount_micro: bigint, nonce_hex: string, signature_hex: string): boolean;

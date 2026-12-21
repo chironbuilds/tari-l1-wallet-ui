@@ -1,0 +1,348 @@
+// Vault relay: a dumb, untrusted mailbox for multi-signature vault sessions.
+//
+// Everything stored here is an opaque string the clients have already encrypted with a key that
+// never leaves their URL fragment, so the relay learns nothing about amounts, recipients or keys,
+// and it cannot forge anything: every client re-verifies every item cryptographically. The relay
+// only provides (a) rendezvous, (b) write-once semantics so a late or hostile writer cannot
+// overwrite a slot someone else already filled, and (c) per-member write tokens so strangers who
+// find a vault id cannot fill its slots with junk.
+//
+// Members are identified by their wallet address, never by a secret the creator hands out. The
+// creator lists the n member addresses; each member wallet derives its own write token from its
+// seed and claims its slot by signing the claim with its address key, which the relay checks. The
+// relay stores only the token's hash, so a lost browser is recovered from the seed, and neither the
+// creator nor the relay can speak for a member.
+//
+//   POST /api/vault/create                  {m, n, network, addresses: [base58 x n]} -> {vid}
+//   POST /api/vault/:vid/claim              {slot, tokenHash, nonceHex, signatureHex} (write-once per slot)
+//   GET  /api/vault/:vid/meta               -> {m, n, network, addresses, claimed: [bool x n]}
+//   PUT  /api/vault/:vid/item/:key          header x-slot-token, body = opaque string, write-once
+//   GET  /api/vault/:vid/item/:key
+//   GET  /api/vault/:vid/items?prefix=...   -> {items: {key: value}}
+//
+// Authorization of PUT, in order:
+//   key  r/<sid>/auth      any member token (publishes the sha256 of that sweep's receipt token)
+//   key  r/<sid>/...       the receipt token whose hash is stored at r/<sid>/auth
+//   key  .../slot<i>/...   the token of member slot i (a member can only speak for itself)
+//   any other key          any member token
+import crypto from "node:crypto";
+import fs from "node:fs";
+import http from "node:http";
+import path from "node:path";
+import { fileURLToPath, URL } from "node:url";
+
+const KEY_RE = /^[a-z0-9][a-z0-9._/-]{0,95}$/;
+const HEX64 = /^[0-9a-f]{64}$/;
+const SLOT_SEGMENT = /(?:^|\/)slot(\d{1,2})(?:\/|$)/;
+
+export const LIMITS = {
+  maxItemBytes: 64 * 1024,
+  maxItemsPerVault: 600,
+  maxBytesPerVault: 6 * 1024 * 1024,
+  maxMembers: 12,
+  ttlMs: 90 * 24 * 3600 * 1000,
+  createPerHour: 20,
+  writesPerMinute: 120,
+  readsPerMinute: 900,
+};
+
+const sha256Hex = (value) => crypto.createHash("sha256").update(value).digest("hex");
+
+function safeEqualHex(a, b) {
+  const x = Buffer.from(a, "hex");
+  const y = Buffer.from(b, "hex");
+  return x.length === y.length && x.length > 0 && crypto.timingSafeEqual(x, y);
+}
+
+/**
+ * `verifyMember(address, purpose, message, nonceHex, signatureHex)` checks a wallet signature made
+ * with the wasm `signVaultMember`. It is injected so tests can run without the wasm package; the
+ * server entry point loads the real one (see VAULT_WASM_PKG).
+ */
+export function createRelay({ dataDir, now = () => Date.now(), verifyMember } = {}) {
+  if (dataDir) fs.mkdirSync(dataDir, { recursive: true });
+  const cache = new Map();
+  const buckets = new Map();
+
+  const fileFor = (vid) => path.join(dataDir, `${vid}.json`);
+
+  function load(vid) {
+    if (!HEX64.test(vid)) return null;
+    if (cache.has(vid)) return cache.get(vid);
+    if (!dataDir) return null;
+    try {
+      const vault = JSON.parse(fs.readFileSync(fileFor(vid), "utf8"));
+      cache.set(vid, vault);
+      return vault;
+    } catch {
+      return null;
+    }
+  }
+
+  function save(vault) {
+    cache.set(vault.vid, vault);
+    if (!dataDir) return;
+    const tmp = `${fileFor(vault.vid)}.${process.pid}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify(vault), { mode: 0o600 });
+    fs.renameSync(tmp, fileFor(vault.vid));
+  }
+
+  function expired(vault) {
+    return now() - vault.touchedAt > LIMITS.ttlMs;
+  }
+
+  function sweepExpired() {
+    if (!dataDir) return;
+    for (const name of fs.readdirSync(dataDir)) {
+      if (!name.endsWith(".json")) continue;
+      const vid = name.slice(0, -5);
+      const vault = load(vid);
+      if (vault && expired(vault)) {
+        cache.delete(vid);
+        fs.rmSync(fileFor(vid), { force: true });
+      }
+    }
+  }
+
+  function allow(client, kind, limit, windowMs) {
+    const t = now();
+    const key = `${kind}:${client}`;
+    if (buckets.size > 20_000) for (const [k, b] of buckets) if (t >= b.resetAt) buckets.delete(k);
+    const b = buckets.get(key);
+    if (!b || t >= b.resetAt) {
+      buckets.set(key, { count: 1, resetAt: t + windowMs });
+      return true;
+    }
+    b.count += 1;
+    return b.count <= limit;
+  }
+
+  /** Index of the member slot whose token hash matches, or -1. */
+  function slotOf(vault, token) {
+    if (typeof token !== "string" || !HEX64.test(token)) return -1;
+    const hash = sha256Hex(Buffer.from(token, "hex"));
+    return vault.tokenHashes.findIndex((h) => h !== null && safeEqualHex(h, hash));
+  }
+
+  function authorize(vault, key, token) {
+    const receipt = /^r\/([0-9a-f]{8,64})\/(.+)$/.exec(key);
+    if (receipt && receipt[2] !== "auth") {
+      const stored = vault.items[`r/${receipt[1]}/auth`];
+      if (!stored || typeof token !== "string" || !HEX64.test(token)) return false;
+      const want = String(stored.value).trim();
+      return HEX64.test(want) && safeEqualHex(want, sha256Hex(Buffer.from(token, "hex")));
+    }
+    const slot = slotOf(vault, token);
+    if (slot < 0) return false;
+    const named = SLOT_SEGMENT.exec(key);
+    return !named || Number(named[1]) === slot;
+  }
+
+  function create(body, client) {
+    if (!allow(client, "create", LIMITS.createPerHour, 3600_000)) return [429, { error: "rate limited" }];
+    const { m, n, network, addresses } = body ?? {};
+    if (
+      !Number.isInteger(m) || !Number.isInteger(n) ||
+      m < 2 || m > n || n > LIMITS.maxMembers ||
+      typeof network !== "string" || !/^[a-z0-9]{3,16}$/.test(network) ||
+      !Array.isArray(addresses) || addresses.length !== n ||
+      !addresses.every((a) => typeof a === "string" && /^[1-9A-HJ-NP-Za-km-z]{40,200}$/.test(a)) ||
+      new Set(addresses).size !== n
+    ) {
+      return [400, { error: "invalid vault" }];
+    }
+    if (typeof verifyMember !== "function") return [500, { error: "member verification unavailable" }];
+    // Reject anything that is not a real address on this network now, rather than at first claim.
+    for (const address of addresses) {
+      try { verifyMember(address, "item", "check", "00".repeat(32), "00".repeat(32)); } catch { return [400, { error: "invalid member address" }]; }
+    }
+    const vid = crypto.randomBytes(32).toString("hex");
+    const vault = { vid, m, n, network, addresses, tokenHashes: Array(n).fill(null), createdAt: now(), touchedAt: now(), items: {}, bytes: 0 };
+    save(vault);
+    return [200, { vid }];
+  }
+
+  function claim(vid, body, client) {
+    if (!allow(client, "write", LIMITS.writesPerMinute, 60_000)) return [429, { error: "rate limited" }];
+    const vault = load(vid);
+    if (!vault || expired(vault)) return [404, { error: "unknown vault" }];
+    const { slot, tokenHash, nonceHex, signatureHex } = body ?? {};
+    if (
+      !Number.isInteger(slot) || slot < 0 || slot >= vault.n ||
+      typeof tokenHash !== "string" || !HEX64.test(tokenHash) ||
+      typeof nonceHex !== "string" || !HEX64.test(nonceHex) ||
+      typeof signatureHex !== "string" || !HEX64.test(signatureHex)
+    ) {
+      return [400, { error: "invalid claim" }];
+    }
+    let genuine = false;
+    try {
+      genuine = verifyMember(vault.addresses[slot], "item", `claim:${vid}:${slot}:${tokenHash}`, nonceHex, signatureHex) === true;
+    } catch { /* treated as not genuine */ }
+    if (!genuine) return [403, { error: "claim not signed by that member's address" }];
+    if (vault.tokenHashes.some((h, i) => h === tokenHash && i !== slot)) return [409, { error: "token already used" }];
+    const current = vault.tokenHashes[slot];
+    if (current !== null) return current === tokenHash ? [200, { ok: true, existing: true }] : [409, { error: "slot already claimed" }];
+    vault.tokenHashes[slot] = tokenHash;
+    vault.touchedAt = now();
+    save(vault);
+    return [200, { ok: true }];
+  }
+
+  function put(vid, key, token, value, client) {
+    if (!allow(client, "write", LIMITS.writesPerMinute, 60_000)) return [429, { error: "rate limited" }];
+    const vault = load(vid);
+    if (!vault || expired(vault)) return [404, { error: "unknown vault" }];
+    if (!KEY_RE.test(key) || key.includes("//") || key.endsWith("/")) return [400, { error: "invalid key" }];
+    if (typeof value !== "string" || value.length === 0 || Buffer.byteLength(value) > LIMITS.maxItemBytes) {
+      return [413, { error: "invalid or oversized item" }];
+    }
+    if (!authorize(vault, key, token)) return [403, { error: "not authorised for this key" }];
+    const existing = vault.items[key];
+    if (existing) {
+      // Idempotent retry of the same write is fine; anything else is refused (write-once).
+      return existing.value === value ? [200, { ok: true, existing: true }] : [409, { error: "already written" }];
+    }
+    const count = Object.keys(vault.items).length;
+    if (count >= LIMITS.maxItemsPerVault || vault.bytes + value.length > LIMITS.maxBytesPerVault) {
+      return [507, { error: "vault is full" }];
+    }
+    vault.items[key] = { value, at: now() };
+    vault.bytes += value.length;
+    vault.touchedAt = now();
+    save(vault);
+    return [200, { ok: true }];
+  }
+
+  function read(vid, client, fn) {
+    if (!allow(client, "read", LIMITS.readsPerMinute, 60_000)) return [429, { error: "rate limited" }];
+    const vault = load(vid);
+    if (!vault || expired(vault)) return [404, { error: "unknown vault" }];
+    return fn(vault);
+  }
+
+  function handle(method, url, headers, bodyText, client) {
+    const u = new URL(url, "http://relay");
+    const parts = u.pathname.split("/").filter(Boolean);
+    if (parts[0] !== "api" || parts[1] !== "vault") return [404, { error: "not found" }];
+    if (method === "POST" && parts.length === 3 && parts[2] === "create") {
+      let body;
+      try { body = JSON.parse(bodyText); } catch { return [400, { error: "invalid json" }]; }
+      return create(body, client);
+    }
+    const vid = parts[2];
+    if (method === "POST" && parts[3] === "claim" && parts.length === 4) {
+      let body;
+      try { body = JSON.parse(bodyText); } catch { return [400, { error: "invalid json" }]; }
+      return claim(vid, body, client);
+    }
+    if (method === "GET" && parts[3] === "meta" && parts.length === 4) {
+      return read(vid, client, (v) => [
+        200,
+        { m: v.m, n: v.n, network: v.network, addresses: v.addresses, claimed: v.tokenHashes.map((h) => h !== null), createdAt: v.createdAt },
+      ]);
+    }
+    if (parts[3] === "item" && parts.length >= 5) {
+      const key = parts.slice(4).join("/");
+      if (method === "PUT") return put(vid, key, headers["x-slot-token"], bodyText, client);
+      if (method === "GET") {
+        return read(vid, client, (v) => {
+          const item = v.items[key];
+          return item ? [200, { key, value: item.value, at: item.at }] : [404, { error: "not found" }];
+        });
+      }
+    }
+    if (method === "GET" && parts[3] === "items" && parts.length === 4) {
+      const prefix = u.searchParams.get("prefix") ?? "";
+      if (prefix.length > 96 || !/^[a-z0-9._/-]*$/.test(prefix)) return [400, { error: "invalid prefix" }];
+      return read(vid, client, (v) => {
+        const items = {};
+        for (const [k, item] of Object.entries(v.items)) if (k.startsWith(prefix)) items[k] = item.value;
+        return [200, { items }];
+      });
+    }
+    return [404, { error: "not found" }];
+  }
+
+  return { handle, sweepExpired, _cache: cache };
+}
+
+// ---------------------------------------------------------------------------------------------
+// HTTP wrapper (only runs when this file is the entry point).
+
+function clientKey(req) {
+  const socketAddress = req.socket.remoteAddress || "unknown";
+  const proxied = ["127.0.0.1", "::1", "::ffff:127.0.0.1"].includes(socketAddress);
+  const forwarded = req.headers["x-client-ip"] ?? req.headers["x-forwarded-for"];
+  return proxied && typeof forwarded === "string" && forwarded.length > 0 && forwarded.length <= 64
+    ? forwarded.split(",")[0].trim()
+    : socketAddress;
+}
+
+export function startServer({ port, bind, dataDir, corsOrigins, verifyMember }) {
+  const relay = createRelay({ dataDir, verifyMember });
+  const server = http.createServer((req, res) => {
+    const origin = req.headers.origin;
+    const headers = {
+      "content-type": "application/json",
+      "cache-control": "no-store",
+      "x-content-type-options": "nosniff",
+    };
+    if (origin && corsOrigins.has(origin)) {
+      headers["access-control-allow-origin"] = origin;
+      headers["access-control-allow-headers"] = "content-type, x-slot-token";
+      headers["access-control-allow-methods"] = "GET, PUT, POST, OPTIONS";
+      headers.vary = "origin";
+    }
+    if (req.method === "OPTIONS") {
+      res.writeHead(204, headers).end();
+      return;
+    }
+    const chunks = [];
+    let size = 0;
+    let aborted = false;
+    req.on("data", (chunk) => {
+      size += chunk.length;
+      if (size > LIMITS.maxItemBytes + 2048) {
+        aborted = true;
+        res.writeHead(413, headers).end(JSON.stringify({ error: "too large" }));
+        req.destroy();
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on("end", () => {
+      if (aborted) return;
+      let status = 500;
+      let payload = { error: "server error" };
+      try {
+        [status, payload] = relay.handle(req.method, req.url, req.headers, Buffer.concat(chunks).toString("utf8"), clientKey(req));
+      } catch (error) {
+        console.error("vault-relay error", error);
+      }
+      res.writeHead(status, headers).end(JSON.stringify(payload));
+    });
+  });
+  server.requestTimeout = 15_000;
+  server.headersTimeout = 10_000;
+  server.listen(port, bind, () => console.log(`vault-relay listening on ${bind}:${port} (data: ${dataDir})`));
+  const timer = setInterval(() => relay.sweepExpired(), 6 * 3600_000);
+  timer.unref();
+  return server;
+}
+
+if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  const args = process.argv.slice(2);
+  const arg = (name) => { const i = args.indexOf(`--${name}`); return i >= 0 ? args[i + 1] : undefined; };
+  // Membership checks use the wallet's own wasm (nodejs build): VAULT_WASM_PKG=/path/to/pkg-node
+  const pkg = process.env.VAULT_WASM_PKG;
+  if (!pkg) { console.error("set VAULT_WASM_PKG to the tari-l1-wasm nodejs package directory"); process.exit(1); }
+  const wasm = (await import("node:module")).createRequire(import.meta.url)(path.resolve(pkg, "tari_l1_wasm.js"));
+  startServer({
+    verifyMember: (address, purpose, message, nonce, signature) => wasm.verifyVaultMember(address, purpose, message, nonce, signature),
+    port: Number(arg("port") || process.env.VAULT_RELAY_PORT || 8091),
+    bind: arg("bind") || process.env.VAULT_RELAY_BIND || "127.0.0.1",
+    dataDir: arg("data") || process.env.VAULT_RELAY_DATA || "./vault-relay-data",
+    corsOrigins: new Set((process.env.CORS_ORIGINS ?? "http://localhost:5173").split(",").map((s) => s.trim()).filter(Boolean)),
+  });
+}

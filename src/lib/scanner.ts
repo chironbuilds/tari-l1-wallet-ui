@@ -268,10 +268,22 @@ async function bridgeFullOutputs(
   return out;
 }
 
+/**
+ * A shared-vault deposit. It is built as a stealth output to the funder's own address (that is how the
+ * funder keeps its mask), so the scanner can decrypt it, but it is locked by a multisig script that
+ * the wallet alone can never satisfy. Counting it would show vault money as the wallet's own balance
+ * and offer it as a coin to spend. Its script is a single multisig opcode (0xb4); ordinary wallet and
+ * coinbase scripts never start with it.
+ */
+export function isVaultScript(scriptHex: string | undefined | null): boolean {
+  return typeof scriptHex === "string" && /^b4/i.test(scriptHex);
+}
+
 export function tryImportOutput(
   wallet: WasmWallet,
   o: ScanOutput,
 ): { handle: WasmWalletOutput | null; reason?: string } {
+  if (isVaultScript(o.script_hex)) return { handle: null, reason: "does not belong to this wallet (vault deposit)" };
   try {
     return {
       handle: wallet.importScannedOutput(

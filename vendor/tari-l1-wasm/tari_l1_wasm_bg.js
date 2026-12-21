@@ -1093,6 +1093,746 @@ export class WasmTxBuilder {
 if (Symbol.dispose) WasmTxBuilder.prototype[Symbol.dispose] = WasmTxBuilder.prototype.free;
 
 /**
+ * Coordinator-side state: holds one-time mask nonces and assembles the final transaction.
+ */
+export class WasmVaultAssembler {
+    static __wrap(ptr) {
+        const obj = Object.create(WasmVaultAssembler.prototype);
+        obj.__wbg_ptr = ptr;
+        WasmVaultAssemblerFinalization.register(obj, obj.__wbg_ptr, obj);
+        return obj;
+    }
+    __destroy_into_raw() {
+        const ptr = this.__wbg_ptr;
+        this.__wbg_ptr = 0;
+        WasmVaultAssemblerFinalization.unregister(this);
+        return ptr;
+    }
+    free() {
+        const ptr = this.__destroy_into_raw();
+        wasm.__wbg_wasmvaultassembler_free(ptr, 0);
+    }
+    /**
+     * The new vault deposit created by a finished sweep's change output, as
+     * `{outputJson, inputMaskHex, valueMicro}`, or nothing if the sweep had no change. The output
+     * is verified to be locked to this policy and to open to the session's change terms.
+     * @param {string} transaction_json
+     * @returns {string | undefined}
+     */
+    changeDeposit(transaction_json) {
+        const ptr0 = passStringToWasm0(transaction_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ret = wasm.wasmvaultassembler_changeDeposit(this.__wbg_ptr, ptr0, len0);
+        if (ret[3]) {
+            throw takeFromExternrefTable0(ret[2]);
+        }
+        let v2;
+        if (ret[0] !== 0) {
+            v2 = getStringFromWasm0(ret[0], ret[1]).slice();
+            wasm.__wbindgen_free(ret[0], ret[1] * 1, 1);
+        }
+        return v2;
+    }
+    /**
+     * The secret mask nonces for `restore`. Treat as a group secret (see `MaskNonces::to_hex`).
+     * @returns {string}
+     */
+    exportNonces() {
+        let deferred2_0;
+        let deferred2_1;
+        try {
+            const ret = wasm.wasmvaultassembler_exportNonces(this.__wbg_ptr);
+            var ptr1 = ret[0];
+            var len1 = ret[1];
+            if (ret[3]) {
+                ptr1 = 0; len1 = 0;
+                throw takeFromExternrefTable0(ret[2]);
+            }
+            deferred2_0 = ptr1;
+            deferred2_1 = len1;
+            return getStringFromWasm0(ptr1, len1);
+        } finally {
+            wasm.__wbindgen_free(deferred2_0, deferred2_1, 1);
+        }
+    }
+    /**
+     * Verifies partials and assembles a validated transaction. Consumes the mask nonces.
+     * @param {string} proposal_json
+     * @param {string} receipt_json
+     * @param {string} gates_json
+     * @param {string} partials_json
+     * @param {string} reveals_json
+     * @param {string} commitments_json
+     * @param {bigint} height
+     * @returns {string}
+     */
+    finalize(proposal_json, receipt_json, gates_json, partials_json, reveals_json, commitments_json, height) {
+        let deferred8_0;
+        let deferred8_1;
+        try {
+            const ptr0 = passStringToWasm0(proposal_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            const len0 = WASM_VECTOR_LEN;
+            const ptr1 = passStringToWasm0(receipt_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            const len1 = WASM_VECTOR_LEN;
+            const ptr2 = passStringToWasm0(gates_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            const len2 = WASM_VECTOR_LEN;
+            const ptr3 = passStringToWasm0(partials_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            const len3 = WASM_VECTOR_LEN;
+            const ptr4 = passStringToWasm0(reveals_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            const len4 = WASM_VECTOR_LEN;
+            const ptr5 = passStringToWasm0(commitments_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            const len5 = WASM_VECTOR_LEN;
+            const ret = wasm.wasmvaultassembler_finalize(this.__wbg_ptr, ptr0, len0, ptr1, len1, ptr2, len2, ptr3, len3, ptr4, len4, ptr5, len5, height);
+            var ptr7 = ret[0];
+            var len7 = ret[1];
+            if (ret[3]) {
+                ptr7 = 0; len7 = 0;
+                throw takeFromExternrefTable0(ret[2]);
+            }
+            deferred8_0 = ptr7;
+            deferred8_1 = len7;
+            return getStringFromWasm0(ptr7, len7);
+        } finally {
+            wasm.__wbindgen_free(deferred8_0, deferred8_1, 1);
+        }
+    }
+    /**
+     * Imports the vault input commitment mask. Stays inside this object.
+     * @param {string} mask_hex
+     */
+    importInputMask(mask_hex) {
+        const ptr0 = passStringToWasm0(mask_hex, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ret = wasm.wasmvaultassembler_importInputMask(this.__wbg_ptr, ptr0, len0);
+        if (ret[1]) {
+            throw takeFromExternrefTable0(ret[0]);
+        }
+    }
+    /**
+     * Creates a sweep session and binds the one-time mask nonces inside this object.
+     * @param {string} policy_record
+     * @param {string} quorum_json
+     * @param {string} attempt_hex
+     * @param {string} input_json
+     * @param {string} recipient
+     * @param {bigint} amount_micro
+     * @param {bigint} fee_micro
+     */
+    constructor(policy_record, quorum_json, attempt_hex, input_json, recipient, amount_micro, fee_micro) {
+        const ptr0 = passStringToWasm0(policy_record, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ptr1 = passStringToWasm0(quorum_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len1 = WASM_VECTOR_LEN;
+        const ptr2 = passStringToWasm0(attempt_hex, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len2 = WASM_VECTOR_LEN;
+        const ptr3 = passStringToWasm0(input_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len3 = WASM_VECTOR_LEN;
+        const ptr4 = passStringToWasm0(recipient, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len4 = WASM_VECTOR_LEN;
+        const ret = wasm.wasmvaultassembler_new(ptr0, len0, ptr1, len1, ptr2, len2, ptr3, len3, ptr4, len4, amount_micro, fee_micro);
+        if (ret[2]) {
+            throw takeFromExternrefTable0(ret[1]);
+        }
+        this.__wbg_ptr = ret[0];
+        WasmVaultAssemblerFinalization.register(this, this.__wbg_ptr, this);
+        return this;
+    }
+    /**
+     * Builds the proposed sweep from both reveals.
+     * @param {string} reveals_json
+     * @param {string} commitments_json
+     * @returns {string}
+     */
+    propose(reveals_json, commitments_json) {
+        let deferred4_0;
+        let deferred4_1;
+        try {
+            const ptr0 = passStringToWasm0(reveals_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            const len0 = WASM_VECTOR_LEN;
+            const ptr1 = passStringToWasm0(commitments_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            const len1 = WASM_VECTOR_LEN;
+            const ret = wasm.wasmvaultassembler_propose(this.__wbg_ptr, ptr0, len0, ptr1, len1);
+            var ptr3 = ret[0];
+            var len3 = ret[1];
+            if (ret[3]) {
+                ptr3 = 0; len3 = 0;
+                throw takeFromExternrefTable0(ret[2]);
+            }
+            deferred4_0 = ptr3;
+            deferred4_1 = len3;
+            return getStringFromWasm0(ptr3, len3);
+        } finally {
+            wasm.__wbindgen_free(deferred4_0, deferred4_1, 1);
+        }
+    }
+    /**
+     * The payment output of a proposal (the one the recipient must confirm), as output JSON.
+     * With change the output order is by commitment, so callers must not assume an index.
+     * @param {string} proposal_json
+     * @returns {string}
+     */
+    recipientOutput(proposal_json) {
+        let deferred3_0;
+        let deferred3_1;
+        try {
+            const ptr0 = passStringToWasm0(proposal_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            const len0 = WASM_VECTOR_LEN;
+            const ret = wasm.wasmvaultassembler_recipientOutput(this.__wbg_ptr, ptr0, len0);
+            var ptr2 = ret[0];
+            var len2 = ret[1];
+            if (ret[3]) {
+                ptr2 = 0; len2 = 0;
+                throw takeFromExternrefTable0(ret[2]);
+            }
+            deferred3_0 = ptr2;
+            deferred3_1 = len2;
+            return getStringFromWasm0(ptr2, len2);
+        } finally {
+            wasm.__wbindgen_free(deferred3_0, deferred3_1, 1);
+        }
+    }
+    /**
+     * Rebuilds an assembler for an existing session from its exported secret nonces, so that any
+     * holder of the group's secrets can finish a sweep whose proposer has gone offline. The
+     * nonces must open the mask commitments in the session or the call fails.
+     * @param {string} policy_record
+     * @param {string} session_json
+     * @param {string} nonces_json
+     * @returns {WasmVaultAssembler}
+     */
+    static restore(policy_record, session_json, nonces_json) {
+        const ptr0 = passStringToWasm0(policy_record, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ptr1 = passStringToWasm0(session_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len1 = WASM_VECTOR_LEN;
+        const ptr2 = passStringToWasm0(nonces_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len2 = WASM_VECTOR_LEN;
+        const ret = wasm.wasmvaultassembler_restore(ptr0, len0, ptr1, len1, ptr2, len2);
+        if (ret[2]) {
+            throw takeFromExternrefTable0(ret[1]);
+        }
+        return WasmVaultAssembler.__wrap(ret[0]);
+    }
+    /**
+     * Independently recomputes the session id from reviewed proposal bytes.
+     * @param {string} proposal_json
+     * @param {string} input_mask_hex
+     * @returns {string}
+     */
+    reviewSessionId(proposal_json, input_mask_hex) {
+        let deferred4_0;
+        let deferred4_1;
+        try {
+            const ptr0 = passStringToWasm0(proposal_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            const len0 = WASM_VECTOR_LEN;
+            const ptr1 = passStringToWasm0(input_mask_hex, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            const len1 = WASM_VECTOR_LEN;
+            const ret = wasm.wasmvaultassembler_reviewSessionId(this.__wbg_ptr, ptr0, len0, ptr1, len1);
+            var ptr3 = ret[0];
+            var len3 = ret[1];
+            if (ret[3]) {
+                ptr3 = 0; len3 = 0;
+                throw takeFromExternrefTable0(ret[2]);
+            }
+            deferred4_0 = ptr3;
+            deferred4_1 = len3;
+            return getStringFromWasm0(ptr3, len3);
+        } finally {
+            wasm.__wbindgen_free(deferred4_0, deferred4_1, 1);
+        }
+    }
+    /**
+     * Session JSON for the signers. Includes only public mask commitments (and, for a sweep with
+     * change, the change amount and mask, which every member of the group needs).
+     * @returns {string}
+     */
+    sessionJson() {
+        let deferred2_0;
+        let deferred2_1;
+        try {
+            const ret = wasm.wasmvaultassembler_sessionJson(this.__wbg_ptr);
+            var ptr1 = ret[0];
+            var len1 = ret[1];
+            if (ret[3]) {
+                ptr1 = 0; len1 = 0;
+                throw takeFromExternrefTable0(ret[2]);
+            }
+            deferred2_0 = ptr1;
+            deferred2_1 = len1;
+            return getStringFromWasm0(ptr1, len1);
+        } finally {
+            wasm.__wbindgen_free(deferred2_0, deferred2_1, 1);
+        }
+    }
+    /**
+     * @param {string} record
+     * @param {string} transaction
+     * @param {bigint} height
+     */
+    static validateFinal(record, transaction, height) {
+        const ptr0 = passStringToWasm0(record, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ptr1 = passStringToWasm0(transaction, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len1 = WASM_VECTOR_LEN;
+        const ret = wasm.wasmvaultassembler_validateFinal(ptr0, len0, ptr1, len1, height);
+        if (ret[1]) {
+            throw takeFromExternrefTable0(ret[0]);
+        }
+    }
+    /**
+     * Declares that this payment goes ahead without the recipient wallet's receipt. Must be called
+     * before `sessionJson` is shared; it is part of the session id.
+     */
+    waiveReceipt() {
+        wasm.wasmvaultassembler_waiveReceipt(this.__wbg_ptr);
+    }
+    /**
+     * Like the constructor, but spends only part of the deposit: `amount_micro` goes to the
+     * recipient and `change_micro` returns to the vault as a new deposit. The deposit's value must
+     * be exactly amount + fee + change (the input mask commitment check enforces it).
+     * @param {string} policy_record
+     * @param {string} quorum_json
+     * @param {string} attempt_hex
+     * @param {string} input_json
+     * @param {string} recipient
+     * @param {bigint} amount_micro
+     * @param {bigint} fee_micro
+     * @param {bigint} change_micro
+     * @returns {WasmVaultAssembler}
+     */
+    static withChange(policy_record, quorum_json, attempt_hex, input_json, recipient, amount_micro, fee_micro, change_micro) {
+        const ptr0 = passStringToWasm0(policy_record, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ptr1 = passStringToWasm0(quorum_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len1 = WASM_VECTOR_LEN;
+        const ptr2 = passStringToWasm0(attempt_hex, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len2 = WASM_VECTOR_LEN;
+        const ptr3 = passStringToWasm0(input_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len3 = WASM_VECTOR_LEN;
+        const ptr4 = passStringToWasm0(recipient, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len4 = WASM_VECTOR_LEN;
+        const ret = wasm.wasmvaultassembler_withChange(ptr0, len0, ptr1, len1, ptr2, len2, ptr3, len3, ptr4, len4, amount_micro, fee_micro, change_micro);
+        if (ret[2]) {
+            throw takeFromExternrefTable0(ret[1]);
+        }
+        return WasmVaultAssembler.__wrap(ret[0]);
+    }
+}
+if (Symbol.dispose) WasmVaultAssembler.prototype[Symbol.dispose] = WasmVaultAssembler.prototype.free;
+
+/**
+ * Collects wallet inputs and funds a policy-script vault UTXO.
+ */
+export class WasmVaultFundingBuilder {
+    __destroy_into_raw() {
+        const ptr = this.__wbg_ptr;
+        this.__wbg_ptr = 0;
+        WasmVaultFundingBuilderFinalization.unregister(this);
+        return ptr;
+    }
+    free() {
+        const ptr = this.__destroy_into_raw();
+        wasm.__wbg_wasmvaultfundingbuilder_free(ptr, 0);
+    }
+    /**
+     * Adds a spendable wallet output to fund the vault.
+     * @param {WasmWalletOutput} input
+     */
+    addInput(input) {
+        _assertClass(input, WasmWalletOutput);
+        wasm.wasmvaultfundingbuilder_addInput(this.__wbg_ptr, input.__wbg_ptr);
+    }
+    /**
+     * Returns transaction and deposit JSON, including the input mask needed for future vault spends.
+     * @returns {string}
+     */
+    build() {
+        let deferred2_0;
+        let deferred2_1;
+        try {
+            const ret = wasm.wasmvaultfundingbuilder_build(this.__wbg_ptr);
+            var ptr1 = ret[0];
+            var len1 = ret[1];
+            if (ret[3]) {
+                ptr1 = 0; len1 = 0;
+                throw takeFromExternrefTable0(ret[2]);
+            }
+            deferred2_0 = ptr1;
+            deferred2_1 = len1;
+            return getStringFromWasm0(ptr1, len1);
+        } finally {
+            wasm.__wbindgen_free(deferred2_0, deferred2_1, 1);
+        }
+    }
+    /**
+     * Creates a funding builder from a spending wallet and a verified policy record.
+     * @param {WasmWallet} wallet
+     * @param {string} policy_record
+     */
+    constructor(wallet, policy_record) {
+        _assertClass(wallet, WasmWallet);
+        const ptr0 = passStringToWasm0(policy_record, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ret = wasm.wasmvaultfundingbuilder_new(wallet.__wbg_ptr, ptr0, len0);
+        if (ret[2]) {
+            throw takeFromExternrefTable0(ret[1]);
+        }
+        this.__wbg_ptr = ret[0];
+        WasmVaultFundingBuilderFinalization.register(this, this.__wbg_ptr, this);
+        return this;
+    }
+    /**
+     * Sets the vault deposit value in micro-Minotari.
+     * @param {bigint} amount_micro
+     */
+    withAmount(amount_micro) {
+        wasm.wasmvaultfundingbuilder_withAmount(this.__wbg_ptr, amount_micro);
+    }
+    /**
+     * Sets the total transaction fee in micro-Minotari, not a per-gram rate.
+     * @param {bigint} fee_micro
+     */
+    withFee(fee_micro) {
+        wasm.wasmvaultfundingbuilder_withFee(this.__wbg_ptr, fee_micro);
+    }
+}
+if (Symbol.dispose) WasmVaultFundingBuilder.prototype[Symbol.dispose] = WasmVaultFundingBuilder.prototype.free;
+
+/**
+ * Per-signer round state. Nonces stay internal; member secrets can be explicitly exported for backup.
+ */
+export class WasmVaultSigner {
+    static __wrap(ptr) {
+        const obj = Object.create(WasmVaultSigner.prototype);
+        obj.__wbg_ptr = ptr;
+        WasmVaultSignerFinalization.register(obj, obj.__wbg_ptr, obj);
+        return obj;
+    }
+    __destroy_into_raw() {
+        const ptr = this.__wbg_ptr;
+        this.__wbg_ptr = 0;
+        WasmVaultSignerFinalization.unregister(this);
+        return ptr;
+    }
+    free() {
+        const ptr = this.__destroy_into_raw();
+        wasm.__wbg_wasmvaultsigner_free(ptr, 0);
+    }
+    /**
+     * Approves the reviewed proposal and produces the TariScript gate signature.
+     * @param {string} proposal_json
+     * @param {string} receipt_json
+     * @param {string} reveals_json
+     * @returns {string}
+     */
+    approve(proposal_json, receipt_json, reveals_json) {
+        let deferred5_0;
+        let deferred5_1;
+        try {
+            const ptr0 = passStringToWasm0(proposal_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            const len0 = WASM_VECTOR_LEN;
+            const ptr1 = passStringToWasm0(receipt_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            const len1 = WASM_VECTOR_LEN;
+            const ptr2 = passStringToWasm0(reveals_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            const len2 = WASM_VECTOR_LEN;
+            const ret = wasm.wasmvaultsigner_approve(this.__wbg_ptr, ptr0, len0, ptr1, len1, ptr2, len2);
+            var ptr4 = ret[0];
+            var len4 = ret[1];
+            if (ret[3]) {
+                ptr4 = 0; len4 = 0;
+                throw takeFromExternrefTable0(ret[2]);
+            }
+            deferred5_0 = ptr4;
+            deferred5_1 = len4;
+            return getStringFromWasm0(ptr4, len4);
+        } finally {
+            wasm.__wbindgen_free(deferred5_0, deferred5_1, 1);
+        }
+    }
+    /**
+     * Round 1: produce the signing commitment. Idempotent for identical request bytes.
+     * @param {string} session_json
+     * @returns {string}
+     */
+    beginRound(session_json) {
+        let deferred3_0;
+        let deferred3_1;
+        try {
+            const ptr0 = passStringToWasm0(session_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            const len0 = WASM_VECTOR_LEN;
+            const ret = wasm.wasmvaultsigner_beginRound(this.__wbg_ptr, ptr0, len0);
+            var ptr2 = ret[0];
+            var len2 = ret[1];
+            if (ret[3]) {
+                ptr2 = 0; len2 = 0;
+                throw takeFromExternrefTable0(ret[2]);
+            }
+            deferred3_0 = ptr2;
+            deferred3_1 = len2;
+            return getStringFromWasm0(ptr2, len2);
+        } finally {
+            wasm.__wbindgen_free(deferred3_0, deferred3_1, 1);
+        }
+    }
+    /**
+     * Binds this signer to a verified policy record and member slot.
+     * @param {string} policy_record
+     * @param {number} member_index
+     * @returns {string}
+     */
+    bind(policy_record, member_index) {
+        let deferred3_0;
+        let deferred3_1;
+        try {
+            const ptr0 = passStringToWasm0(policy_record, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            const len0 = WASM_VECTOR_LEN;
+            const ret = wasm.wasmvaultsigner_bind(this.__wbg_ptr, ptr0, len0, member_index);
+            var ptr2 = ret[0];
+            var len2 = ret[1];
+            if (ret[3]) {
+                ptr2 = 0; len2 = 0;
+                throw takeFromExternrefTable0(ret[2]);
+            }
+            deferred3_0 = ptr2;
+            deferred3_1 = len2;
+            return getStringFromWasm0(ptr2, len2);
+        } finally {
+            wasm.__wbindgen_free(deferred3_0, deferred3_1, 1);
+        }
+    }
+    /**
+     * Signs a proof of possession over the policy enrollment id.
+     * @param {string} members_json
+     * @param {number} threshold
+     * @returns {string}
+     */
+    enrollmentProof(members_json, threshold) {
+        let deferred3_0;
+        let deferred3_1;
+        try {
+            const ptr0 = passStringToWasm0(members_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            const len0 = WASM_VECTOR_LEN;
+            const ret = wasm.wasmvaultsigner_enrollmentProof(this.__wbg_ptr, ptr0, len0, threshold);
+            var ptr2 = ret[0];
+            var len2 = ret[1];
+            if (ret[3]) {
+                ptr2 = 0; len2 = 0;
+                throw takeFromExternrefTable0(ret[2]);
+            }
+            deferred3_0 = ptr2;
+            deferred3_1 = len2;
+            return getStringFromWasm0(ptr2, len2);
+        } finally {
+            wasm.__wbindgen_free(deferred3_0, deferred3_1, 1);
+        }
+    }
+    /**
+     * Exports the member secret for sealed backup. Do not leave this value in JS state.
+     * @returns {string}
+     */
+    exportSecretKeyHex() {
+        let deferred1_0;
+        let deferred1_1;
+        try {
+            const ret = wasm.wasmvaultsigner_exportSecretKeyHex(this.__wbg_ptr);
+            deferred1_0 = ret[0];
+            deferred1_1 = ret[1];
+            return getStringFromWasm0(ret[0], ret[1]);
+        } finally {
+            wasm.__wbindgen_free(deferred1_0, deferred1_1, 1);
+        }
+    }
+    /**
+     * Eight-character key fingerprint for display, not proof of identity.
+     * @returns {string}
+     */
+    get fingerprint() {
+        let deferred1_0;
+        let deferred1_1;
+        try {
+            const ret = wasm.wasmvaultsigner_fingerprint(this.__wbg_ptr);
+            deferred1_0 = ret[0];
+            deferred1_1 = ret[1];
+            return getStringFromWasm0(ret[0], ret[1]);
+        } finally {
+            wasm.__wbindgen_free(deferred1_0, deferred1_1, 1);
+        }
+    }
+    /**
+     * Restores a member key previously exported for sealed backup only.
+     * @param {string} network
+     * @param {string} secret
+     * @returns {WasmVaultSigner}
+     */
+    static fromSecretKeyHex(network, secret) {
+        const ptr0 = passStringToWasm0(network, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ptr1 = passStringToWasm0(secret, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len1 = WASM_VECTOR_LEN;
+        const ret = wasm.wasmvaultsigner_fromSecretKeyHex(ptr0, len0, ptr1, len1);
+        if (ret[2]) {
+            throw takeFromExternrefTable0(ret[1]);
+        }
+        return WasmVaultSigner.__wrap(ret[0]);
+    }
+    /**
+     * The signer for this wallet in one vault: the key is calculated from the wallet seed and the
+     * vault id, so it can always be re-created from the seed (see `WasmWallet`'s derivation).
+     * @param {WasmWallet} wallet
+     * @param {string} vault_id_hex
+     * @returns {WasmVaultSigner}
+     */
+    static fromWallet(wallet, vault_id_hex) {
+        _assertClass(wallet, WasmWallet);
+        const ptr0 = passStringToWasm0(vault_id_hex, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ret = wasm.wasmvaultsigner_fromWallet(wallet.__wbg_ptr, ptr0, len0);
+        if (ret[2]) {
+            throw takeFromExternrefTable0(ret[1]);
+        }
+        return WasmVaultSigner.__wrap(ret[0]);
+    }
+    /**
+     * Imports the vault input commitment mask (deposit record). Stays inside this object.
+     * @param {string} mask_hex
+     */
+    importInputMask(mask_hex) {
+        const ptr0 = passStringToWasm0(mask_hex, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ret = wasm.wasmvaultsigner_importInputMask(this.__wbg_ptr, ptr0, len0);
+        if (ret[1]) {
+            throw takeFromExternrefTable0(ret[0]);
+        }
+    }
+    /**
+     * Network this signer is bound to.
+     * @returns {string}
+     */
+    get network() {
+        let deferred1_0;
+        let deferred1_1;
+        try {
+            const ret = wasm.wasmvaultsigner_network(this.__wbg_ptr);
+            deferred1_0 = ret[0];
+            deferred1_1 = ret[1];
+            return getStringFromWasm0(ret[0], ret[1]);
+        } finally {
+            wasm.__wbindgen_free(deferred1_0, deferred1_1, 1);
+        }
+    }
+    /**
+     * Generates an independent member key. The secret stays inside this object.
+     * @param {string} network
+     */
+    constructor(network) {
+        const ptr0 = passStringToWasm0(network, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ret = wasm.wasmvaultsigner_new(ptr0, len0);
+        if (ret[2]) {
+            throw takeFromExternrefTable0(ret[1]);
+        }
+        this.__wbg_ptr = ret[0];
+        WasmVaultSignerFinalization.register(this, this.__wbg_ptr, this);
+        return this;
+    }
+    /**
+     * Member public key encoded as compressed Ristretto hex.
+     * @returns {string}
+     */
+    get publicKeyHex() {
+        let deferred1_0;
+        let deferred1_1;
+        try {
+            const ret = wasm.wasmvaultsigner_publicKeyHex(this.__wbg_ptr);
+            deferred1_0 = ret[0];
+            deferred1_1 = ret[1];
+            return getStringFromWasm0(ret[0], ret[1]);
+        } finally {
+            wasm.__wbindgen_free(deferred1_0, deferred1_1, 1);
+        }
+    }
+    /**
+     * Round 2: open the commitment after both commitments are collected.
+     * @param {string} commitments_json
+     * @returns {string}
+     */
+    reveal(commitments_json) {
+        let deferred3_0;
+        let deferred3_1;
+        try {
+            const ptr0 = passStringToWasm0(commitments_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            const len0 = WASM_VECTOR_LEN;
+            const ret = wasm.wasmvaultsigner_reveal(this.__wbg_ptr, ptr0, len0);
+            var ptr2 = ret[0];
+            var len2 = ret[1];
+            if (ret[3]) {
+                ptr2 = 0; len2 = 0;
+                throw takeFromExternrefTable0(ret[2]);
+            }
+            deferred3_0 = ptr2;
+            deferred3_1 = len2;
+            return getStringFromWasm0(ptr2, len2);
+        } finally {
+            wasm.__wbindgen_free(deferred3_0, deferred3_1, 1);
+        }
+    }
+    /**
+     * Independently reviews the proposed sweep. Returns display data only.
+     * @param {string} session_json
+     * @param {string} proposal_json
+     * @returns {string}
+     */
+    review(session_json, proposal_json) {
+        let deferred4_0;
+        let deferred4_1;
+        try {
+            const ptr0 = passStringToWasm0(session_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            const len0 = WASM_VECTOR_LEN;
+            const ptr1 = passStringToWasm0(proposal_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            const len1 = WASM_VECTOR_LEN;
+            const ret = wasm.wasmvaultsigner_review(this.__wbg_ptr, ptr0, len0, ptr1, len1);
+            var ptr3 = ret[0];
+            var len3 = ret[1];
+            if (ret[3]) {
+                ptr3 = 0; len3 = 0;
+                throw takeFromExternrefTable0(ret[2]);
+            }
+            deferred4_0 = ptr3;
+            deferred4_1 = len3;
+            return getStringFromWasm0(ptr3, len3);
+        } finally {
+            wasm.__wbindgen_free(deferred4_0, deferred4_1, 1);
+        }
+    }
+    /**
+     * Produces the script/metadata partial. Consumes the signer's one-time nonces.
+     * @param {string} gates_json
+     * @returns {string}
+     */
+    sign(gates_json) {
+        let deferred3_0;
+        let deferred3_1;
+        try {
+            const ptr0 = passStringToWasm0(gates_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            const len0 = WASM_VECTOR_LEN;
+            const ret = wasm.wasmvaultsigner_sign(this.__wbg_ptr, ptr0, len0);
+            var ptr2 = ret[0];
+            var len2 = ret[1];
+            if (ret[3]) {
+                ptr2 = 0; len2 = 0;
+                throw takeFromExternrefTable0(ret[2]);
+            }
+            deferred3_0 = ptr2;
+            deferred3_1 = len2;
+            return getStringFromWasm0(ptr2, len2);
+        } finally {
+            wasm.__wbindgen_free(deferred3_0, deferred3_1, 1);
+        }
+    }
+}
+if (Symbol.dispose) WasmVaultSigner.prototype[Symbol.dispose] = WasmVaultSigner.prototype.free;
+
+/**
  * A verified output value and memo, without spending authority. Free the handle after use.
  */
 export class WasmViewedOutput {
@@ -1228,6 +1968,38 @@ export class WasmWallet {
         return ret !== 0;
     }
     /**
+     * Confirms recipient recovery only; this does not authorize the vault input.
+     * @param {string} session_id_hex
+     * @param {string} recipient_address
+     * @param {string} output_json
+     * @param {bigint} expected_amount_micro
+     * @returns {string}
+     */
+    confirmVaultRecipient(session_id_hex, recipient_address, output_json, expected_amount_micro) {
+        let deferred5_0;
+        let deferred5_1;
+        try {
+            const ptr0 = passStringToWasm0(session_id_hex, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            const len0 = WASM_VECTOR_LEN;
+            const ptr1 = passStringToWasm0(recipient_address, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            const len1 = WASM_VECTOR_LEN;
+            const ptr2 = passStringToWasm0(output_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            const len2 = WASM_VECTOR_LEN;
+            const ret = wasm.wasmwallet_confirmVaultRecipient(this.__wbg_ptr, ptr0, len0, ptr1, len1, ptr2, len2, expected_amount_micro);
+            var ptr4 = ret[0];
+            var len4 = ret[1];
+            if (ret[3]) {
+                ptr4 = 0; len4 = 0;
+                throw takeFromExternrefTable0(ret[2]);
+            }
+            deferred5_0 = ptr4;
+            deferred5_1 = len4;
+            return getStringFromWasm0(ptr4, len4);
+        } finally {
+            wasm.__wbindgen_free(deferred5_0, deferred5_1, 1);
+        }
+    }
+    /**
      * Creates a fresh spendable UTXO handle owned by this wallet (useful for testing flows and
      * self-transfer construction before on-chain confirmation).
      * @param {bigint} value_micro
@@ -1239,6 +2011,33 @@ export class WasmWallet {
             throw takeFromExternrefTable0(ret[1]);
         }
         return WasmWalletOutput.__wrap(ret[0]);
+    }
+    /**
+     * Creates a vault input: a policy-script UTXO plus the commitment mask for the deposit record.
+     * The returned `inputMaskHex` is a secret — seal it and do not leave it in JS state.
+     * @param {string} policy_record
+     * @param {bigint} value_micro
+     * @returns {string}
+     */
+    createVaultInput(policy_record, value_micro) {
+        let deferred3_0;
+        let deferred3_1;
+        try {
+            const ptr0 = passStringToWasm0(policy_record, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            const len0 = WASM_VECTOR_LEN;
+            const ret = wasm.wasmwallet_createVaultInput(this.__wbg_ptr, ptr0, len0, value_micro);
+            var ptr2 = ret[0];
+            var len2 = ret[1];
+            if (ret[3]) {
+                ptr2 = 0; len2 = 0;
+                throw takeFromExternrefTable0(ret[2]);
+            }
+            deferred3_0 = ptr2;
+            deferred3_1 = len2;
+            return getStringFromWasm0(ptr2, len2);
+        } finally {
+            wasm.__wbindgen_free(deferred3_0, deferred3_1, 1);
+        }
     }
     /**
      * Debug: hashes range-proof hex with Tari's domain hasher (matches chain rangeproof_hash).
@@ -1535,6 +2334,90 @@ export class WasmWallet {
             return getStringFromWasm0(ret[0], ret[1]);
         } finally {
             wasm.__wbindgen_free(deferred1_0, deferred1_1, 1);
+        }
+    }
+    /**
+     * Signs a vault membership message (`purpose` is `item` or `bind`) with the wallet's spend key.
+     * @param {string} purpose
+     * @param {string} message
+     * @returns {string}
+     */
+    signVaultMember(purpose, message) {
+        let deferred4_0;
+        let deferred4_1;
+        try {
+            const ptr0 = passStringToWasm0(purpose, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            const len0 = WASM_VECTOR_LEN;
+            const ptr1 = passStringToWasm0(message, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            const len1 = WASM_VECTOR_LEN;
+            const ret = wasm.wasmwallet_signVaultMember(this.__wbg_ptr, ptr0, len0, ptr1, len1);
+            var ptr3 = ret[0];
+            var len3 = ret[1];
+            if (ret[3]) {
+                ptr3 = 0; len3 = 0;
+                throw takeFromExternrefTable0(ret[2]);
+            }
+            deferred4_0 = ptr3;
+            deferred4_1 = len3;
+            return getStringFromWasm0(ptr3, len3);
+        } finally {
+            wasm.__wbindgen_free(deferred4_0, deferred4_1, 1);
+        }
+    }
+    /**
+     * The member's relay write token for one vault (32 bytes, hex), calculated from the wallet seed
+     * and the vault id. The relay stores only its hash, so it is never handed out and can always be
+     * re-created from the seed.
+     * @param {string} vault_id_hex
+     * @returns {string}
+     */
+    vaultRelayToken(vault_id_hex) {
+        let deferred3_0;
+        let deferred3_1;
+        try {
+            const ptr0 = passStringToWasm0(vault_id_hex, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            const len0 = WASM_VECTOR_LEN;
+            const ret = wasm.wasmwallet_vaultRelayToken(this.__wbg_ptr, ptr0, len0);
+            var ptr2 = ret[0];
+            var len2 = ret[1];
+            if (ret[3]) {
+                ptr2 = 0; len2 = 0;
+                throw takeFromExternrefTable0(ret[2]);
+            }
+            deferred3_0 = ptr2;
+            deferred3_1 = len2;
+            return getStringFromWasm0(ptr2, len2);
+        } finally {
+            wasm.__wbindgen_free(deferred3_0, deferred3_1, 1);
+        }
+    }
+    /**
+     * The shared secret for a payload someone encrypted to this wallet's address with
+     * `vaultWrapSecret`. `ephemeral_pub_hex` is the sender's one-time public key.
+     * @param {string} ephemeral_pub_hex
+     * @param {string} context
+     * @returns {string}
+     */
+    vaultUnwrapSecret(ephemeral_pub_hex, context) {
+        let deferred4_0;
+        let deferred4_1;
+        try {
+            const ptr0 = passStringToWasm0(ephemeral_pub_hex, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            const len0 = WASM_VECTOR_LEN;
+            const ptr1 = passStringToWasm0(context, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            const len1 = WASM_VECTOR_LEN;
+            const ret = wasm.wasmwallet_vaultUnwrapSecret(this.__wbg_ptr, ptr0, len0, ptr1, len1);
+            var ptr3 = ret[0];
+            var len3 = ret[1];
+            if (ret[3]) {
+                ptr3 = 0; len3 = 0;
+                throw takeFromExternrefTable0(ret[2]);
+            }
+            deferred4_0 = ptr3;
+            deferred4_1 = len3;
+            return getStringFromWasm0(ptr3, len3);
+        } finally {
+            wasm.__wbindgen_free(deferred4_0, deferred4_1, 1);
         }
     }
     /**
@@ -1895,6 +2778,100 @@ export function parseAmount(s) {
     }
     return BigInt.asUintN(64, ret[0]);
 }
+
+/**
+ * Encrypts to an address: returns `{ephemeralPubHex, sharedHex}`. `sharedHex` is a 256-bit secret
+ * only the sender and the address's wallet can compute; use it as a symmetric key for the payload.
+ * @param {string} address
+ * @param {string} context
+ * @returns {string}
+ */
+export function vaultWrapSecret(address, context) {
+    let deferred4_0;
+    let deferred4_1;
+    try {
+        const ptr0 = passStringToWasm0(address, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ptr1 = passStringToWasm0(context, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len1 = WASM_VECTOR_LEN;
+        const ret = wasm.vaultWrapSecret(ptr0, len0, ptr1, len1);
+        var ptr3 = ret[0];
+        var len3 = ret[1];
+        if (ret[3]) {
+            ptr3 = 0; len3 = 0;
+            throw takeFromExternrefTable0(ret[2]);
+        }
+        deferred4_0 = ptr3;
+        deferred4_1 = len3;
+        return getStringFromWasm0(ptr3, len3);
+    } finally {
+        wasm.__wbindgen_free(deferred4_0, deferred4_1, 1);
+    }
+}
+
+/**
+ * Checks a signature made with `signVaultMember` against an address.
+ * @param {string} address
+ * @param {string} purpose
+ * @param {string} message
+ * @param {string} nonce_hex
+ * @param {string} signature_hex
+ * @returns {boolean}
+ */
+export function verifyVaultMember(address, purpose, message, nonce_hex, signature_hex) {
+    const ptr0 = passStringToWasm0(address, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+    const len0 = WASM_VECTOR_LEN;
+    const ptr1 = passStringToWasm0(purpose, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+    const len1 = WASM_VECTOR_LEN;
+    const ptr2 = passStringToWasm0(message, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+    const len2 = WASM_VECTOR_LEN;
+    const ptr3 = passStringToWasm0(nonce_hex, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+    const len3 = WASM_VECTOR_LEN;
+    const ptr4 = passStringToWasm0(signature_hex, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+    const len4 = WASM_VECTOR_LEN;
+    const ret = wasm.verifyVaultMember(ptr0, len0, ptr1, len1, ptr2, len2, ptr3, len3, ptr4, len4);
+    if (ret[2]) {
+        throw takeFromExternrefTable0(ret[1]);
+    }
+    return ret[0] !== 0;
+}
+
+/**
+ * @param {string} network
+ * @param {string} address
+ * @param {string} session_id_hex
+ * @param {string} output_hash_hex
+ * @param {bigint} amount_micro
+ * @param {string} nonce_hex
+ * @param {string} signature_hex
+ * @returns {boolean}
+ */
+export function verifyVaultRecipientConfirmation(network, address, session_id_hex, output_hash_hex, amount_micro, nonce_hex, signature_hex) {
+    const ptr0 = passStringToWasm0(network, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+    const len0 = WASM_VECTOR_LEN;
+    const ptr1 = passStringToWasm0(address, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+    const len1 = WASM_VECTOR_LEN;
+    const ptr2 = passStringToWasm0(session_id_hex, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+    const len2 = WASM_VECTOR_LEN;
+    const ptr3 = passStringToWasm0(output_hash_hex, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+    const len3 = WASM_VECTOR_LEN;
+    const ptr4 = passStringToWasm0(nonce_hex, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+    const len4 = WASM_VECTOR_LEN;
+    const ptr5 = passStringToWasm0(signature_hex, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+    const len5 = WASM_VECTOR_LEN;
+    const ret = wasm.verifyVaultRecipientConfirmation(ptr0, len0, ptr1, len1, ptr2, len2, ptr3, len3, amount_micro, ptr4, len4, ptr5, len5);
+    if (ret[2]) {
+        throw takeFromExternrefTable0(ret[1]);
+    }
+    return ret[0] !== 0;
+}
+export function __wbg___wbindgen_debug_string_c25d447a39f5578f(arg0, arg1) {
+    const ret = debugString(arg1);
+    const ptr1 = passStringToWasm0(ret, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+    const len1 = WASM_VECTOR_LEN;
+    getDataViewMemory0().setInt32(arg0 + 4 * 1, len1, true);
+    getDataViewMemory0().setInt32(arg0 + 4 * 0, ptr1, true);
+}
 export function __wbg___wbindgen_is_function_1ff95bcc5517c252(arg0) {
     const ret = typeof(arg0) === 'function';
     return ret;
@@ -2030,6 +3007,15 @@ const WasmTariAddressFinalization = (typeof FinalizationRegistry === 'undefined'
 const WasmTxBuilderFinalization = (typeof FinalizationRegistry === 'undefined')
     ? { register: () => {}, unregister: () => {} }
     : new FinalizationRegistry(ptr => wasm.__wbg_wasmtxbuilder_free(ptr, 1));
+const WasmVaultAssemblerFinalization = (typeof FinalizationRegistry === 'undefined')
+    ? { register: () => {}, unregister: () => {} }
+    : new FinalizationRegistry(ptr => wasm.__wbg_wasmvaultassembler_free(ptr, 1));
+const WasmVaultFundingBuilderFinalization = (typeof FinalizationRegistry === 'undefined')
+    ? { register: () => {}, unregister: () => {} }
+    : new FinalizationRegistry(ptr => wasm.__wbg_wasmvaultfundingbuilder_free(ptr, 1));
+const WasmVaultSignerFinalization = (typeof FinalizationRegistry === 'undefined')
+    ? { register: () => {}, unregister: () => {} }
+    : new FinalizationRegistry(ptr => wasm.__wbg_wasmvaultsigner_free(ptr, 1));
 const WasmViewedOutputFinalization = (typeof FinalizationRegistry === 'undefined')
     ? { register: () => {}, unregister: () => {} }
     : new FinalizationRegistry(ptr => wasm.__wbg_wasmviewedoutput_free(ptr, 1));
@@ -2054,6 +3040,71 @@ function _assertClass(instance, klass) {
     if (!(instance instanceof klass)) {
         throw new Error(`expected instance of ${klass.name}`);
     }
+}
+
+function debugString(val) {
+    // primitive types
+    const type = typeof val;
+    if (type == 'number' || type == 'boolean' || val == null) {
+        return  `${val}`;
+    }
+    if (type == 'string') {
+        return `"${val}"`;
+    }
+    if (type == 'symbol') {
+        const description = val.description;
+        if (description == null) {
+            return 'Symbol';
+        } else {
+            return `Symbol(${description})`;
+        }
+    }
+    if (type == 'function') {
+        const name = val.name;
+        if (typeof name == 'string' && name.length > 0) {
+            return `Function(${name})`;
+        } else {
+            return 'Function';
+        }
+    }
+    // objects
+    if (Array.isArray(val)) {
+        const length = val.length;
+        let debug = '[';
+        if (length > 0) {
+            debug += debugString(val[0]);
+        }
+        for(let i = 1; i < length; i++) {
+            debug += ', ' + debugString(val[i]);
+        }
+        debug += ']';
+        return debug;
+    }
+    // Test for built-in
+    const builtInMatches = /\[object ([^\]]+)\]/.exec(toString.call(val));
+    let className;
+    if (builtInMatches && builtInMatches.length > 1) {
+        className = builtInMatches[1];
+    } else {
+        // Failed to match the standard '[object ClassName]'
+        return toString.call(val);
+    }
+    if (className == 'Object') {
+        // we're a user defined class or Object
+        // JSON.stringify avoids problems with cycles, and is generally much
+        // easier than looping through ownProperties of `val`.
+        try {
+            return 'Object(' + JSON.stringify(val) + ')';
+        } catch (_) {
+            return 'Object';
+        }
+    }
+    // errors
+    if (val instanceof Error) {
+        return `${val.name}: ${val.message}\n${val.stack}`;
+    }
+    // TODO we could test for more things here, like `Set`s and `Map`s.
+    return className;
 }
 
 function getArrayJsValueFromWasm0(ptr, len) {

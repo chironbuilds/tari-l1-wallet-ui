@@ -107,6 +107,8 @@ function handle(msg: InMessage) {
       return;
     }
     for (const { height, output: o } of msg.items) {
+      // Shared-vault deposits are decryptable by the funder but are not the wallet's money (see scanner.ts).
+      if (/^b4/i.test(o.script_hex ?? "")) continue;
       try {
         const owned = wallet.importScannedOutput(
           o.commitment_hex,

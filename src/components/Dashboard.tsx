@@ -16,6 +16,7 @@ import {
   Settings as SettingsIcon,
   Sun,
   Tag,
+  Users,
   Wallet as WalletIcon,
   X,
 } from "lucide-react";
@@ -43,6 +44,8 @@ import { LayerJump } from "./LayerJump";
 import { BurnPanel } from "./BurnPanel";
 import { ClaimBurnPanel } from "./ClaimBurnPanel";
 import { NetworkSwitch } from "./NetworkSwitch";
+import { VaultPanel } from "./vault/VaultPanel";
+import { parseLink, type VaultLink } from "../lib/vault/links";
 import { coinSymbol, networkLabel } from "../lib/tari";
 
 type Panel =
@@ -60,6 +63,7 @@ type Panel =
   | "dapps"
   | "burn"
   | "claimburn"
+  | "vault"
   | null;
 
 /** True while the viewport is phone-sized. Re-evaluates on rotation and resize. */
@@ -84,7 +88,17 @@ export function Dashboard() {
   const store = useStore();
   const { t } = useI18n();
   const l1Rows = useCollapseOnScroll();
-  const [panel, setPanel] = useState<Panel>(null);
+  const [vaultLink, setVaultLink] = useState<VaultLink | null>(() => parseLink(window.location.hash));
+  const [panel, setPanel] = useState<Panel>(() => (vaultLink && parseLink(window.location.hash) ? "vault" : null));
+  // A vault link opened in a tab that already has the wallet open (hash change, no reload) must still work.
+  useEffect(() => {
+    const onHash = () => {
+      const l = parseLink(window.location.hash);
+      if (l) { setVaultLink(l); setPanel("vault"); }
+    };
+    window.addEventListener("hashchange", onHash);
+    return () => window.removeEventListener("hashchange", onHash);
+  }, []);
   const [dark, setDark] = useState(() => {
     try {
       return localStorage.getItem(THEME_KEY) === "dark";
@@ -138,7 +152,11 @@ export function Dashboard() {
   }, null);
   const failedCount = store.history.filter((t) => t.status === "failed").length;
   const recent = [...store.history].sort((a, b) => b.createdAt - a.createdAt);
-  const openPanel = (p: Panel) => setPanel(p);
+  // A link only applies to the panel it opened; clicking the rail later shows the normal list.
+  const openPanel = (p: Panel) => {
+    if (p === "vault") setVaultLink(null);
+    setPanel(p);
+  };
   const symbol = coinSymbol(store.network);
   const isMainnet = store.network === "mainnet";
 
@@ -210,6 +228,11 @@ export function Dashboard() {
             >
               <Flame size={20} />
             </button>
+            {store.network === "esmeralda" && store.layer !== "L2" && (
+              <button className="un-rail-btn" title="Shared vaults (testnet)" onClick={() => openPanel("vault")}>
+                <Users size={20} />
+              </button>
+            )}
             <button
               className="un-rail-btn rail-secondary"
               title={t("dash.devTools")}
@@ -497,6 +520,7 @@ export function Dashboard() {
                 {panel === "dapps" && <DappStore />}
                 {panel === "burn" && <BurnPanel />}
                 {panel === "claimburn" && <ClaimBurnPanel />}
+                {panel === "vault" && <VaultPanel initialLink={vaultLink} />}
               </div>
             </Card>
           </div>

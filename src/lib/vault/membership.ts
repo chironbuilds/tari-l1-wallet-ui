@@ -1,0 +1,84 @@
+// Membership by address key. A vault member is identified by the wallet address the creator listed,
+// never by a secret someone hands over:
+//   * the relay write token is derived from the member's wallet seed and claimed by an address-key
+//     signature, so a lost browser is recovered from the seed;
+//   * the vault signing key is derived from the wallet seed and the vault id;
+//   * the relay's sealing key is delivered to each member encrypted to that member's address;
+//   * each member binds their signing key to their address with an address-key signature, which
+//     every other member checks before accepting it.
+import type * as Wasm from "@chironbuilder/tari-l1-wasm";
+import { b64uToBytes, bytesToB64u, hexToBytes, importSecretKey, newSecretKey, open, seal } from "./crypto";
+import { claimSlot, type VaultMeta, type VaultRelay } from "./relay";
+
+type WasmModule = typeof Wasm;
+type Wallet = InstanceType<WasmModule["WasmWallet"]>;
+type SigJson = { nonceHex: string; signatureHex: string };
+
+export const bindMessage = (vid: string, slot: number, publicKeyHex: string) => `bind:${vid}:${slot}:${publicKeyHex}`;
+
+export function spendKeyOf(wasm: WasmModule, address: string): string | null {
+  try {
+    const a = wasm.WasmTariAddress.fromBase58(address);
+    const key = a.spendKeyHex;
+    a.free();
+    return key;
+  } catch {
+    return null;
+  }
+}
+
+/** The slot the wallet holds in this vault, or -1. */
+export function mySlot(wasm: WasmModule, wallet: Wallet, meta: VaultMeta): number {
+  const mine = wallet.publicSpendKeyHex;
+  return meta.addresses.findIndex((a) => spendKeyOf(wasm, a) === mine);
+}
+
+export function sign(wallet: Wallet, purpose: "item" | "bind", message: string): SigJson {
+  return JSON.parse(wallet.signVaultMember(purpose, message)) as SigJson;
+}
+
+/** Claims this wallet's slot (idempotent) and returns the derived relay token. */
+export async function claimMySlot(base: string, vid: string, slot: number, wallet: Wallet): Promise<string> {
+  const token = wallet.vaultRelayToken(vid);
+  await claimSlot(base, vid, slot, token, (message) => sign(wallet, "item", message));
+  return token;
+}
+
+const keyContext = (vid: string, slot: number) => `vault:${vid}:to:${slot}`;
+const keyItem = (slot: number) => `keys/to-${slot}`;
+const aesFromShared = (sharedHex: string) => importSecretKey(bytesToB64u(hexToBytes(sharedHex)));
+
+/**
+ * The creator seals the vault key to every member's address (their own included, so a recovered
+ * wallet can fetch it again). Nothing here is a link secret; only the addressed wallet can open its copy.
+ */
+export async function publishVaultKey(
+  wasm: WasmModule,
+  relay: VaultRelay,
+  token: string,
+  addresses: string[],
+  vaultKey: string,
+): Promise<void> {
+  for (let slot = 0; slot < addresses.length; slot++) {
+    const wrapped = JSON.parse(wasm.vaultWrapSecret(addresses[slot], keyContext(relay.vid, slot))) as { ephemeralPubHex: string; sharedHex: string };
+    const blob = await seal(await aesFromShared(wrapped.sharedHex), `${relay.vid}|${keyItem(slot)}`, { k: vaultKey });
+    await relay.putRaw(keyItem(slot), token, JSON.stringify({ e: wrapped.ephemeralPubHex, c: blob }));
+  }
+}
+
+/** Opens this member's copy of the vault key. Null until the creator has published it. */
+export async function fetchVaultKey(wallet: Wallet, relay: VaultRelay, slot: number): Promise<string | null> {
+  const text = await relay.getRawItem(keyItem(slot));
+  if (!text) return null;
+  try {
+    const item = JSON.parse(text) as { e: string; c: string };
+    if (!/^[0-9a-f]{64}$/.test(item.e)) return null;
+    const shared = wallet.vaultUnwrapSecret(item.e, keyContext(relay.vid, slot));
+    const opened = await open<{ k: string }>(await aesFromShared(shared), `${relay.vid}|${keyItem(slot)}`, item.c);
+    return typeof opened.k === "string" && b64uToBytes(opened.k).length === 32 ? opened.k : null;
+  } catch {
+    return null;
+  }
+}
+
+export { newSecretKey };

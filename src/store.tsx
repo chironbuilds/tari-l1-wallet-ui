@@ -19,6 +19,7 @@ import {
   fetchMiddlewareTip,
   findHeightForTimestamp,
   tryImportOutput,
+  isVaultScript,
   type ScanOutput,
   type ScanProgress,
 } from "./lib/scanner";
@@ -502,6 +503,8 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     for (const u of srcUtxos) {
       if (u.kind === "demo") continue;
       if (!u.raw && !isCommitmentId(u.id)) continue;
+      // A vault deposit saved by an earlier version as if it were the wallet's own coin: drop it.
+      if (u.raw && isVaultScript(u.raw.script_hex)) continue;
       if (u.raw) {
         const { handle } = tryImportOutput(w, u.raw);
         if (handle) {
