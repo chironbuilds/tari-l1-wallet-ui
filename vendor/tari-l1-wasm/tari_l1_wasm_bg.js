@@ -1365,6 +1365,19 @@ export class WasmVaultAssembler {
         }
     }
     /**
+     * Gives the assembler the vault's audit secret. `finalize` re-runs the same review as a signer,
+     * including the audit check on change, so it needs the secret for an audit policy.
+     * @param {string} secret_hex
+     */
+    setAuditSecret(secret_hex) {
+        const ptr0 = passStringToWasm0(secret_hex, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ret = wasm.wasmvaultassembler_setAuditSecret(this.__wbg_ptr, ptr0, len0);
+        if (ret[1]) {
+            throw takeFromExternrefTable0(ret[0]);
+        }
+    }
+    /**
      * @param {string} record
      * @param {string} transaction
      * @param {bigint} height
@@ -1487,6 +1500,19 @@ export class WasmVaultFundingBuilder {
      */
     withAmount(amount_micro) {
         wasm.wasmvaultfundingbuilder_withAmount(this.__wbg_ptr, amount_micro);
+    }
+    /**
+     * Gives the builder the vault's audit secret. Needed, and checked against the policy, when the
+     * vault has an audit key.
+     * @param {string} secret_hex
+     */
+    withAuditSecret(secret_hex) {
+        const ptr0 = passStringToWasm0(secret_hex, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ret = wasm.wasmvaultfundingbuilder_withAuditSecret(this.__wbg_ptr, ptr0, len0);
+        if (ret[1]) {
+            throw takeFromExternrefTable0(ret[0]);
+        }
     }
     /**
      * Sets the total transaction fee in micro-Minotari, not a per-gram rate.
@@ -1624,6 +1650,35 @@ export class WasmVaultSigner {
             return getStringFromWasm0(ptr2, len2);
         } finally {
             wasm.__wbindgen_free(deferred3_0, deferred3_1, 1);
+        }
+    }
+    /**
+     * As `enrollmentProof`, for a policy that carries an audit public key.
+     * @param {string} members_json
+     * @param {number} threshold
+     * @param {string} audit_key_hex
+     * @returns {string}
+     */
+    enrollmentProofWithAudit(members_json, threshold, audit_key_hex) {
+        let deferred4_0;
+        let deferred4_1;
+        try {
+            const ptr0 = passStringToWasm0(members_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            const len0 = WASM_VECTOR_LEN;
+            const ptr1 = passStringToWasm0(audit_key_hex, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            const len1 = WASM_VECTOR_LEN;
+            const ret = wasm.wasmvaultsigner_enrollmentProofWithAudit(this.__wbg_ptr, ptr0, len0, threshold, ptr1, len1);
+            var ptr3 = ret[0];
+            var len3 = ret[1];
+            if (ret[3]) {
+                ptr3 = 0; len3 = 0;
+                throw takeFromExternrefTable0(ret[2]);
+            }
+            deferred4_0 = ptr3;
+            deferred4_1 = len3;
+            return getStringFromWasm0(ptr3, len3);
+        } finally {
+            wasm.__wbindgen_free(deferred4_0, deferred4_1, 1);
         }
     }
     /**
@@ -1802,6 +1857,20 @@ export class WasmVaultSigner {
             return getStringFromWasm0(ptr3, len3);
         } finally {
             wasm.__wbindgen_free(deferred4_0, deferred4_1, 1);
+        }
+    }
+    /**
+     * Gives this signer the vault's audit secret. It must match the audit key in the bound policy.
+     * With it the signer checks, before approving, that any change output can be read with the
+     * audit key. Without it, a signer refuses any sweep with change under an audit policy.
+     * @param {string} secret_hex
+     */
+    setAuditSecret(secret_hex) {
+        const ptr0 = passStringToWasm0(secret_hex, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ret = wasm.wasmvaultsigner_setAuditSecret(this.__wbg_ptr, ptr0, len0);
+        if (ret[1]) {
+            throw takeFromExternrefTable0(ret[0]);
         }
     }
     /**
@@ -2686,6 +2755,42 @@ export function commitValue(blinding_factor_hex, value) {
 }
 
 /**
+ * The vault's audit key pair, derived from the sealing key `K` (which every member holds and the
+ * relay never sees) and the vault id. Every member derives the same pair, so nothing has to be
+ * agreed or delivered. The audit secret cannot be used to recover `K` (one-way hash), and it is a
+ * different scalar from every signing key (a separate domain), so it can read amounts and do
+ * nothing else. Returns `{secretHex, publicHex}`.
+ * @param {string} network
+ * @param {string} sealing_key_hex
+ * @param {string} vault_id_hex
+ * @returns {string}
+ */
+export function deriveVaultAudit(network, sealing_key_hex, vault_id_hex) {
+    let deferred5_0;
+    let deferred5_1;
+    try {
+        const ptr0 = passStringToWasm0(network, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ptr1 = passStringToWasm0(sealing_key_hex, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len1 = WASM_VECTOR_LEN;
+        const ptr2 = passStringToWasm0(vault_id_hex, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len2 = WASM_VECTOR_LEN;
+        const ret = wasm.deriveVaultAudit(ptr0, len0, ptr1, len1, ptr2, len2);
+        var ptr4 = ret[0];
+        var len4 = ret[1];
+        if (ret[3]) {
+            ptr4 = 0; len4 = 0;
+            throw takeFromExternrefTable0(ret[2]);
+        }
+        deferred5_0 = ptr4;
+        deferred5_1 = len4;
+        return getStringFromWasm0(ptr4, len4);
+    } finally {
+        wasm.__wbindgen_free(deferred5_0, deferred5_1, 1);
+    }
+}
+
+/**
  * The commitment-generator fingerprint a challenge must carry (hex).
  * @returns {string}
  */
@@ -2777,6 +2882,105 @@ export function parseAmount(s) {
         throw takeFromExternrefTable0(ret[1]);
     }
     return BigInt.asUintN(64, ret[0]);
+}
+
+/**
+ * What the audit secret can read from one vault output: `{valueMicro, maskHex}`, or `null` if the
+ * output is not this vault's or was not built for the audit key. It reads the amount and the
+ * blinding factor and does nothing else.
+ * @param {string} policy_record
+ * @param {string} audit_secret_hex
+ * @param {string} output_json
+ * @returns {string}
+ */
+export function vaultAuditOpen(policy_record, audit_secret_hex, output_json) {
+    let deferred5_0;
+    let deferred5_1;
+    try {
+        const ptr0 = passStringToWasm0(policy_record, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ptr1 = passStringToWasm0(audit_secret_hex, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len1 = WASM_VECTOR_LEN;
+        const ptr2 = passStringToWasm0(output_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len2 = WASM_VECTOR_LEN;
+        const ret = wasm.vaultAuditOpen(ptr0, len0, ptr1, len1, ptr2, len2);
+        var ptr4 = ret[0];
+        var len4 = ret[1];
+        if (ret[3]) {
+            ptr4 = 0; len4 = 0;
+            throw takeFromExternrefTable0(ret[2]);
+        }
+        deferred5_0 = ptr4;
+        deferred5_1 = len4;
+        return getStringFromWasm0(ptr4, len4);
+    } finally {
+        wasm.__wbindgen_free(deferred5_0, deferred5_1, 1);
+    }
+}
+
+/**
+ * First step of an audit scan: reads an output from the three fields the chain scan returns
+ * (commitment, encrypted data, sender offset key, all hex). Returns the amount in micro-units as a
+ * string, or `null` if the output was not built for this audit secret. The caller must confirm
+ * every hit against the full output with `vaultAuditOpen`, which also checks the vault script.
+ * @param {string} audit_secret_hex
+ * @param {string} commitment_hex
+ * @param {string} encrypted_data_hex
+ * @param {string} sender_offset_hex
+ * @returns {string}
+ */
+export function vaultAuditProbe(audit_secret_hex, commitment_hex, encrypted_data_hex, sender_offset_hex) {
+    let deferred6_0;
+    let deferred6_1;
+    try {
+        const ptr0 = passStringToWasm0(audit_secret_hex, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ptr1 = passStringToWasm0(commitment_hex, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len1 = WASM_VECTOR_LEN;
+        const ptr2 = passStringToWasm0(encrypted_data_hex, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len2 = WASM_VECTOR_LEN;
+        const ptr3 = passStringToWasm0(sender_offset_hex, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len3 = WASM_VECTOR_LEN;
+        const ret = wasm.vaultAuditProbe(ptr0, len0, ptr1, len1, ptr2, len2, ptr3, len3);
+        var ptr5 = ret[0];
+        var len5 = ret[1];
+        if (ret[3]) {
+            ptr5 = 0; len5 = 0;
+            throw takeFromExternrefTable0(ret[2]);
+        }
+        deferred6_0 = ptr5;
+        deferred6_1 = len5;
+        return getStringFromWasm0(ptr5, len5);
+    } finally {
+        wasm.__wbindgen_free(deferred6_0, deferred6_1, 1);
+    }
+}
+
+/**
+ * The consensus bytes (hex) of a policy's vault script, so a chain scan can tell a vault output
+ * from any other output by comparing the script of the full output it fetched.
+ * @param {string} policy_record
+ * @returns {string}
+ */
+export function vaultScriptHex(policy_record) {
+    let deferred3_0;
+    let deferred3_1;
+    try {
+        const ptr0 = passStringToWasm0(policy_record, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ret = wasm.vaultScriptHex(ptr0, len0);
+        var ptr2 = ret[0];
+        var len2 = ret[1];
+        if (ret[3]) {
+            ptr2 = 0; len2 = 0;
+            throw takeFromExternrefTable0(ret[2]);
+        }
+        deferred3_0 = ptr2;
+        deferred3_1 = len2;
+        return getStringFromWasm0(ptr2, len2);
+    } finally {
+        wasm.__wbindgen_free(deferred3_0, deferred3_1, 1);
+    }
 }
 
 /**

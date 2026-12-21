@@ -5,7 +5,7 @@
 // the session terms, the recipient's receipt). The only decisions the relay can influence are
 // liveness ones: whether and when a step happens.
 import type * as Wasm from "@chironbuilder/tari-l1-wasm";
-import { importSecretKey, newSecretKey, randomHex, sha256OfHex } from "./crypto";
+import { b64uToBytes, importSecretKey, newSecretKey, randomHex, sha256OfHex } from "./crypto";
 import type { VaultRelay } from "./relay";
 import { bindMessage } from "./membership";
 
@@ -13,6 +13,18 @@ export type WasmModule = typeof Wasm;
 export type Signer = InstanceType<WasmModule["WasmVaultSigner"]>;
 
 export const POLICY_KIND = "outruna-tari-vault-policy-v1";
+
+/** The vault's audit key pair (docs section 15.2). The secret reads amounts and can do nothing else. */
+export interface AuditKeys {
+  secretHex: string;
+  publicHex: string;
+}
+
+/** Every member derives the same pair from the sealing key `K` (base64url) and the vault id. */
+export function deriveAudit(wasm: WasmModule, network: string, vid: string, sealingKeyB64: string): AuditKeys {
+  const keyHex = Array.from(b64uToBytes(sealingKeyB64), (b) => b.toString(16).padStart(2, "0")).join("");
+  return JSON.parse(wasm.deriveVaultAudit(network, keyHex, vid)) as AuditKeys;
+}
 
 export interface MemberInfo {
   publicKeyHex: string;
@@ -52,6 +64,7 @@ export async function readSetup(
   n: number,
   network: string,
   addresses: string[],
+  auditPublicHex?: string,
 ): Promise<Setup> {
   const items = await relay.items("setup/");
   const pubs: { slot: number; pub: PubItem }[] = [];
@@ -85,6 +98,7 @@ export async function readSetup(
       network,
       threshold: m,
       members: members.map((x) => ({ publicKeyHex: x.publicKeyHex })),
+      ...(auditPublicHex ? { auditKeyHex: auditPublicHex } : {}),
       proofs: members.map((x) => proofs.get(x.slot)),
     });
   }
@@ -125,17 +139,23 @@ export async function postMyPub(
 }
 
 /** Published once every member's key has been checked against their address. */
-export async function postMyProof(relay: VaultRelay, token: string, slot: number, signer: Signer, setup: Setup, m: number) {
-  const proof = JSON.parse(signer.enrollmentProof(JSON.stringify(setup.members.map((x) => x.publicKeyHex)), m)) as SigJson;
+export async function postMyProof(relay: VaultRelay, token: string, slot: number, signer: Signer, setup: Setup, m: number, auditPublicHex?: string) {
+  const members = JSON.stringify(setup.members.map((x) => x.publicKeyHex));
+  const proof = JSON.parse(
+    auditPublicHex ? signer.enrollmentProofWithAudit(members, m, auditPublicHex) : signer.enrollmentProof(members, m),
+  ) as SigJson;
   await relay.put(slotKey("setup", slot, "proof"), token, proof);
 }
 
 /** Verifies the finished record (every proof of possession) and binds the signer to its slot. */
-export function bindSigner(signer: Signer, setup: Setup): number {
+export function bindSigner(signer: Signer, setup: Setup, auditSecretHex?: string): number {
   if (!setup.record) throw new Error("the group is not complete yet");
   const index = setup.members.findIndex((x) => x.publicKeyHex === signer.publicKeyHex);
   if (index < 0) throw new Error("your key is not part of this group");
   signer.bind(setup.record, index);
+  // `bind` clears any earlier secret, so it is set after it. Without it this signer refuses any
+  // payment that has change (fail closed).
+  if (auditSecretHex) signer.setAuditSecret(auditSecretHex);
   return index;
 }
 
@@ -239,6 +259,8 @@ export interface VaultCtx {
   signer: Signer;
   setup: Setup;
   myIndex: number;
+  /** Present when the vault carries an audit key. */
+  audit?: AuditKeys;
   tipHeight: () => Promise<number>;
   submit: (txJson: string) => Promise<{ accepted: boolean; result: string }>;
   /** The sweep the signer's in-memory round state belongs to. Signer state cannot survive a reload. */
@@ -471,8 +493,16 @@ async function depositFor(ctx: VaultCtx, view: SweepView): Promise<Deposit> {
   return dep;
 }
 
+/** Binds the signer afresh (clearing round state) and gives it the audit secret again, as `bind` clears it. */
+function rebind(ctx: VaultCtx) {
+  ctx.signer.bind(ctx.setup.record!, ctx.myIndex);
+  if (ctx.audit) ctx.signer.setAuditSecret(ctx.audit.secretHex);
+}
+
 function restoreAssembler(ctx: VaultCtx, view: SweepView, dep: Deposit) {
   const asm = ctx.wasm.WasmVaultAssembler.restore(ctx.setup.record!, view.meta.session, view.meta.nonces);
+  // Finalising re-runs the signers' review, which for an audit vault includes the change check.
+  if (ctx.audit) asm.setAuditSecret(ctx.audit.secretHex);
   asm.importInputMask(dep.inputMaskHex);
   return asm;
 }
@@ -509,7 +539,7 @@ export async function cancelSweep(ctx: VaultCtx, sid: string): Promise<void> {
   await ctx.relay.put(`sweep/${sid}/slot${ctx.slot}/cancel`, ctx.token, { at: Date.now() });
   if (ctx.activeSid === sid) {
     ctx.activeSid = undefined;
-    ctx.signer.bind(ctx.setup.record!, ctx.myIndex); // drops any in-flight round state and its nonces
+    rebind(ctx); // drops any in-flight round state and its nonces
   }
 }
 
@@ -523,7 +553,7 @@ export async function advanceSweep(ctx: VaultCtx, sid: string, opts: AdvanceOpti
 
   // 1. Join: commit to this round's nonces.
   if (opts.join && pos !== null && !view.mine.committed && !view.live) {
-    ctx.signer.bind(ctx.setup.record!, ctx.myIndex); // fresh, idle signer for a new round
+    rebind(ctx); // fresh, idle signer for a new round
     ctx.signer.importInputMask(dep.inputMaskHex);
     const commitment = ctx.signer.beginRound(view.meta.session);
     ctx.activeSid = sid;

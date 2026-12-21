@@ -14,7 +14,7 @@ LIMITS.writesPerMinute = 1e9; LIMITS.readsPerMinute = 1e9; LIMITS.createPerHour 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const out = fs.mkdtempSync(path.join(os.tmpdir(), "vault-e2e-"));
 await build({
-  entryPoints: { flow: path.join(here, "../src/lib/vault/flow.ts"), relay: path.join(here, "../src/lib/vault/relay.ts"), crypto: path.join(here, "../src/lib/vault/crypto.ts"), membership: path.join(here, "../src/lib/vault/membership.ts") },
+  entryPoints: { flow: path.join(here, "../src/lib/vault/flow.ts"), relay: path.join(here, "../src/lib/vault/relay.ts"), crypto: path.join(here, "../src/lib/vault/crypto.ts"), membership: path.join(here, "../src/lib/vault/membership.ts"), audit: path.join(here, "../src/lib/vault/audit.ts") },
   outdir: out, bundle: true, format: "esm", platform: "node", logLevel: "error", external: ["@chironbuilder/tari-l1-wasm"],
 });
 const imp = (n) => import(pathToFileURL(path.join(out, `${n}.js`)).href);
@@ -22,6 +22,7 @@ const flow = await imp("flow");
 const { VaultRelay, createRelayVault } = await imp("relay");
 const C = await imp("crypto");
 const M = await imp("membership");
+const A = await imp("audit");
 const wasm = createRequire(import.meta.url)(path.resolve(process.env.WASM_NODE_PKG));
 
 const PORT = 18091 + Math.floor(Math.random() * 500);
@@ -41,10 +42,10 @@ const addressOf = (w) => { const a = w.getAddress(); const t = a.toBase58(); a.f
 
 // Members are wallets. Nobody hands out a secret: tokens, signing keys and the sealing key all
 // come from each wallet (the sealing key is delivered encrypted to each member's address).
-async function formGroup(m, n, labels) {
+async function formGroup(m, n, labels, audit = false) {
   const wallets = Array.from({ length: n }, () => new wasm.WasmWallet("esmeralda"));
   const addresses = wallets.map(addressOf);
-  const vid = await createRelayVault(base, { m, n, network: "esmeralda", addresses });
+  const vid = await createRelayVault(base, { m, n, network: "esmeralda", addresses, ...(audit ? { audit: true } : {}) });
   const members = [];
   for (let slot = 0; slot < n; slot++) {
     const token = await M.claimMySlot(base, vid, slot, wallets[slot]);
@@ -58,26 +59,27 @@ async function formGroup(m, n, labels) {
     mem.relay.setKey(await C.importSecretKey(got));
   }
   const key = await C.importSecretKey(vaultKey);
+  const auditKeys = audit ? flow.deriveAudit(wasm, "esmeralda", vid, vaultKey) : undefined;
   for (const mem of members) {
     const bind = M.sign(mem.wallet, "bind", M.bindMessage(vid, mem.slot, mem.signer.publicKeyHex));
     await flow.postMyPub(mem.relay, mem.token, mem.slot, mem.signer, labels?.[mem.slot] ?? `member${mem.slot}`, bind);
   }
-  const preview = await flow.readSetup(wasm, members[0].relay, m, n, "esmeralda", addresses);
+  const preview = await flow.readSetup(wasm, members[0].relay, m, n, "esmeralda", addresses, auditKeys?.publicHex);
   assert.equal(preview.joined, n);
-  for (const mem of members) await flow.postMyProof(mem.relay, mem.token, mem.slot, mem.signer, preview, m);
-  const setup = await flow.readSetup(wasm, members[0].relay, m, n, "esmeralda", addresses);
+  for (const mem of members) await flow.postMyProof(mem.relay, mem.token, mem.slot, mem.signer, preview, m, auditKeys?.publicHex);
+  const setup = await flow.readSetup(wasm, members[0].relay, m, n, "esmeralda", addresses, auditKeys?.publicHex);
   assert.ok(setup.record, "policy record complete");
   for (const mem of members) {
     mem.setup = setup;
-    mem.myIndex = flow.bindSigner(mem.signer, setup);
+    mem.myIndex = flow.bindSigner(mem.signer, setup, auditKeys?.secretHex);
   }
-  return { vid, key, members, setup, vaultKey, addresses, wallets };
+  return { vid, key, members, setup, vaultKey, addresses, wallets, audit: auditKeys };
 }
 
 function ctxFor(group, mem, m, n) {
   return {
     wasm, relay: mem.relay, vid: group.vid, network: "esmeralda", m, n, slot: mem.slot, token: mem.token,
-    signer: mem.signer, setup: group.setup, myIndex: mem.myIndex,
+    signer: mem.signer, setup: group.setup, myIndex: mem.myIndex, audit: group.audit,
     tipHeight: async () => 10, submit: async () => ({ accepted: true, result: "ACCEPTED" }),
   };
 }
@@ -123,6 +125,83 @@ try {
   await runSweep(2, 3, [0, 2], "2-of-3");
   await runSweep(3, 5, [1, 3, 4], "3-of-5");
   const big = await runSweep(5, 7, [0, 1, 3, 5, 6], "5-of-7");
+
+  // --- audit key: a vault whose amounts the audit secret can read, and nothing else ---
+  {
+    const g = await formGroup(2, 3, undefined, true);
+    check("audit: the relay records the flag", (await g.members[0].relay.meta()).audit === true);
+    check("audit: every member derives the same key", g.audit && /^[0-9a-f]{64}$/.test(g.audit.publicHex));
+    const record = JSON.parse(g.setup.record);
+    check("audit: the policy record carries the audit key", record.auditKeyHex === g.audit.publicHex);
+    const funder = new wasm.WasmWallet("esmeralda");
+    const dep = JSON.parse(funder.createVaultInput(g.setup.record, 5_000_000n));
+    const opened = JSON.parse(wasm.vaultAuditOpen(g.setup.record, g.audit.secretHex, dep.outputJson));
+    check("audit: the audit secret reads a deposit's amount", opened?.valueMicro === "5000000");
+    check("audit: a wrong secret reads nothing", (() => { try { return wasm.vaultAuditOpen(g.setup.record, flow.deriveAudit(wasm, "esmeralda", g.vid, C.newSecretKey()).secretHex, dep.outputJson) === "null"; } catch { return true; } })());
+    const deposit = await flow.postDeposit(g.members[0].relay, g.members[0].token, { outputJson: dep.outputJson, inputMaskHex: dep.inputMaskHex, valueMicro: "5000000", fundedAt: Date.now() });
+    const recipient = new wasm.WasmWallet("esmeralda");
+    const quorum = [0, 2];
+    const ctxs = new Map(g.members.map((mem) => [mem.myIndex, ctxFor(g, mem, 2, 3)]));
+    const { sid, link } = await flow.createSweep(ctxs.get(0), { deposit, recipient: recipient.getAddress().toBase58(), amountMicro: 2_000_000n, feeMicro: 1000n, quorum });
+    const relayR = new VaultRelay(base, g.vid, await C.importSecretKey(C.newSecretKey()));
+    let confirmed = false, view;
+    for (let r = 0; r < 40; r++) {
+      for (const idx of quorum) view = await flow.advanceSweep(ctxs.get(idx), sid, { join: true, approve: true, assemble: true, publish: idx === quorum[0] });
+      if (!confirmed) {
+        const { request } = await flow.readPaymentRequest(relayR, link);
+        if (request) { await flow.confirmPayment(relayR, link, request, (a, b, c, d) => recipient.confirmVaultRecipient(a, b, c, d)); confirmed = true; }
+      }
+      if (view.phase === "published") break;
+    }
+    check("audit: a payment with change is published", view?.phase === "published", view?.phase);
+    if (view?.finalTx) {
+      wasm.WasmVaultAssembler.validateFinal(g.setup.record, view.finalTx, 10n);
+      const outs = JSON.parse(view.finalTx).body.outputs;
+      const reads = outs.map((o) => JSON.parse(wasm.vaultAuditOpen(g.setup.record, g.audit.secretHex, JSON.stringify(o))));
+      check("audit: the audit secret reads the change and only the change", reads.filter(Boolean).length === 1 && reads.find(Boolean).valueMicro === "2999000", JSON.stringify(reads.map((x) => x?.valueMicro ?? null)));
+
+      // The ledger: incoming and outgoing, from synthetic blocks built out of the real outputs.
+      const scanOut = (o, hash) => ({ commitment_hex: o.commitment, hash_hex: hash, encrypted_data_hex: o.encrypted_data.data, sender_offset_pub_hex: o.sender_offset_public_key, script_hex: "", metadata_sig_hex: "", minimum_value_promise: "0", maturity: "0", output_type_byte: 0, range_proof_type_byte: 0, coinbase_extra_hex: "" });
+      const depOut = JSON.parse(dep.outputJson);
+      const isVault = (o) => wasm.vaultAuditProbe(g.audit.secretHex, o.commitment, o.encrypted_data.data, o.sender_offset_public_key) !== "null";
+      const changeOut = outs.find(isVault);
+      const payOut = outs.find((o) => !isVault(o));
+      const blocks = [
+        { height: 100, outputs: [scanOut(depOut, "h-dep")], inputHashes: [] },
+        { height: 120, outputs: [scanOut(changeOut, "h-chg"), scanOut(payOut, "h-pay")], inputHashes: ["h-dep"] },
+      ];
+      const deps = { probe: (o) => { const v = wasm.vaultAuditProbe(g.audit.secretHex, o.commitment_hex, o.encrypted_data_hex, o.sender_offset_pub_hex); return v === "null" ? null : BigInt(v); }, scriptHex: "" };
+      const st = A.summarize(await A.buildLedger(blocks, deps));
+      const inE = st.entries.filter((e) => e.kind === "in"), outE = st.entries.filter((e) => e.kind === "out");
+      check("audit ledger: the deposit shows as incoming", inE.length === 1 && inE[0].valueMicro === 5_000_000n && inE[0].height === 100);
+      check("audit ledger: the payment shows as outgoing (payment + fee)", outE.length === 1 && outE[0].valueMicro === 2_001_000n && outE[0].height === 120, outE.map((e) => String(e.valueMicro)).join(","));
+      check("audit ledger: the remaining balance is the change", st.balanceMicro === 2_999_000n && st.unspentCount === 1, String(st.balanceMicro));
+      check("audit ledger: the recipient's output is not counted", st.entries.length === 2);
+    }
+    // a member whose signer lacks the audit secret refuses a payment with change
+    const g2 = await formGroup(2, 3, undefined, true);
+    const dep2 = JSON.parse(funder.createVaultInput(g2.setup.record, 5_000_000n));
+    const deposit2 = await flow.postDeposit(g2.members[0].relay, g2.members[0].token, { outputJson: dep2.outputJson, inputMaskHex: dep2.inputMaskHex, valueMicro: "5000000", fundedAt: Date.now() });
+    const bare = g2.members.find((x) => x.myIndex === quorum[1]);
+    bare.signer.bind(g2.setup.record, bare.myIndex); // bind clears the audit secret: this member never had it
+    const c2 = new Map(g2.members.map((mem) => [mem.myIndex, ctxFor(g2, mem, 2, 3)]));
+    c2.get(bare.myIndex).audit = undefined;
+    const sw = await flow.createSweep(c2.get(0), { deposit: deposit2, recipient: recipient.getAddress().toBase58(), amountMicro: 2_000_000n, feeMicro: 1000n, quorum });
+    const relayR2 = new VaultRelay(base, g2.vid, await C.importSecretKey(C.newSecretKey()));
+    let confirmed2 = false, refused = false, lastErr = "", ph;
+    for (let r = 0; r < 12 && !refused; r++) {
+      for (const idx of quorum) {
+        try { const v = await flow.advanceSweep(c2.get(idx), sw.sid, { join: true, approve: true, assemble: true, publish: idx === 0 }); ph = v.phase; }
+        catch (e) { refused = true; lastErr = String(e.message ?? e); }
+      }
+      if (!confirmed2) {
+        const { request } = await flow.readPaymentRequest(relayR2, sw.link);
+        if (request) { await flow.confirmPayment(relayR2, sw.link, request, (a, b, c, d) => recipient.confirmVaultRecipient(a, b, c, d)); confirmed2 = true; }
+      }
+    }
+    check("audit: the recipient confirmed, so only the missing audit secret can stop the payment", confirmed2);
+    check("audit: a signer without the audit secret does not approve a payment with change", refused && ph !== "published", lastErr.slice(0, 80) + " | " + ph);
+  }
 
   // --- adversarial, against the finished 5-of-7 group ---
   const { g, sid } = big;

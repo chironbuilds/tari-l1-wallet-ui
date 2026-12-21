@@ -12,10 +12,12 @@ import { getUnlocked, relayBase, unlockVault, wasm, type Unlocked } from "../../
 import { Note, NETWORK_FOR_VAULTS } from "./shared";
 import { VaultHome } from "./VaultHome";
 import { ReceiptPage } from "./ReceiptPage";
+import { AuditLedger, decodeAuditPackage, type AuditPackage } from "./AuditLedger";
 
 type View =
   | { k: "list" }
   | { k: "create" }
+  | { k: "audit" }
   | { k: "join"; link: Extract<VaultLink, { t: "invite" }> }
   | { k: "open"; vid: string; sid?: string }
   | { k: "receipt"; link: Extract<VaultLink, { t: "receipt" }> };
@@ -40,6 +42,7 @@ export function VaultPanel({ initialLink }: { initialLink?: VaultLink | null }) 
     if (next) setView(next);
   }, [initialLink]);
 
+  if (view.k === "audit") return <AuditTool onBack={() => setView({ k: "list" })} />;
   if (view.k === "create") return <Create onDone={(vid) => { refresh(); setView({ k: "open", vid }); }} onBack={() => setView({ k: "list" })} />;
   if (view.k === "join")
     return <Join link={view.link} onDone={(vid) => { refresh(); setView({ k: "open", vid }); }} onBack={() => setView({ k: "list" })} />;
@@ -104,6 +107,9 @@ function List({ vaults, setView, refresh }: { vaults: StoredVault[]; setView: (v
         <Button onClick={() => setView({ k: "create" })}>
           <Plus size={15} /> Create a vault
         </Button>
+        <Button variant="outline" onClick={() => setView({ k: "audit" })}>
+          <ShieldCheck size={15} /> Audit a vault
+        </Button>
       </div>
       <div className="space-y-2 border-t pt-4" style={{ borderColor: "var(--tari-border)" }}>
         <Field label="Have an invite or payment link?">
@@ -121,6 +127,26 @@ function List({ vaults, setView, refresh }: { vaults: StoredVault[]; setView: (v
 
 // ---------------------------------------------------------------------------------------------
 
+function AuditTool({ onBack }: { onBack: () => void }) {
+  const [text, setText] = useState("");
+  const pkg: AuditPackage | null = useMemo(() => decodeAuditPackage(text.trim()), [text]);
+  return (
+    <div className="space-y-4">
+      <Button variant="ghost" size="sm" onClick={onBack}><ArrowLeft size={14} /> Back</Button>
+      <h2 className="text-lg font-bold text-[var(--tari-text)]">Audit a vault</h2>
+      <p className="text-sm text-zinc-500">
+        Paste the audit package a member gave you. With it you can read the amount of every deposit and payment of that vault from the chain.
+        You cannot spend, and you cannot see who was paid.
+      </p>
+      <Field label="Audit package">
+        <TextInput value={text} onChange={(e) => setText(e.target.value)} placeholder="Paste here" spellCheck={false} />
+      </Field>
+      {text.trim() && !pkg && <Note tone="warn">That is not an audit package.</Note>}
+      {pkg && <AuditLedger pkg={pkg} />}
+    </div>
+  );
+}
+
 const short = (a: string) => `${a.slice(0, 10)}…${a.slice(-6)}`;
 
 function Create({ onDone, onBack }: { onDone: (vid: string) => void; onBack: () => void }) {
@@ -132,6 +158,7 @@ function Create({ onDone, onBack }: { onDone: (vid: string) => void; onBack: () 
   const [me, setMe] = useState("");
   const [others, setOthers] = useState<string[]>(Array(11).fill(""));
   const [busy, setBusy] = useState(false);
+  const [audit, setAudit] = useState(false);
   const [done, setDone] = useState<{ vid: string; link: string } | null>(null);
 
   const mChoices = useMemo(() => Array.from({ length: n - 1 }, (_, i) => i + 2), [n]);
@@ -155,7 +182,7 @@ function Create({ onDone, onBack }: { onDone: (vid: string) => void; onBack: () 
     setBusy(true);
     try {
       const addresses = [myAddress, ...list];
-      const vid = await createRelayVault(relayBase(), { m, n, network: NETWORK_FOR_VAULTS, addresses });
+      const vid = await createRelayVault(relayBase(), { m, n, network: NETWORK_FOR_VAULTS, addresses, ...(audit ? { audit: true } : {}) });
       const token = await claimMySlot(relayBase(), vid, 0, wallet);
       const vaultKey = newSecretKey();
       const relay = new VaultRelay(relayBase(), vid, await importSecretKey(vaultKey));
@@ -203,6 +230,16 @@ function Create({ onDone, onBack }: { onDone: (vid: string) => void; onBack: () 
       <Field label="Approvals needed to spend" hint={`${m} of ${n}: any ${m} of the ${n} people can approve a payment together; fewer than ${m} can do nothing.`}>
         <Segmented value={String(m)} onChange={(v) => setM(Number(v))} options={mChoices.map((x) => ({ value: String(x), label: String(x) }))} />
       </Field>
+      <label className="flex items-start gap-2.5 text-sm text-[var(--tari-text)]">
+        <input type="checkbox" className="mt-1" checked={audit} onChange={(e) => setAudit(e.target.checked)} />
+        <span>
+          Make amounts auditable
+          <span className="block text-xs text-zinc-500">
+            Adds an audit key that all members share. Whoever holds it can read every amount that enters or leaves this vault, and nothing
+            else: not who was paid, and it cannot spend. It cannot be added or removed later.
+          </span>
+        </span>
+      </label>
       <Field label="Your name in this vault" hint={`You are member 1, using this wallet (${myAddress ? short(myAddress) : "…"}).`}>
         <TextInput value={me} onChange={(e) => setMe(e.target.value)} placeholder="Alex" maxLength={40} />
       </Field>

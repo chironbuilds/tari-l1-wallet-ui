@@ -15,7 +15,7 @@
 //
 //   POST /api/vault/create                  {m, n, network, addresses: [base58 x n]} -> {vid}
 //   POST /api/vault/:vid/claim              {slot, tokenHash, nonceHex, signatureHex} (write-once per slot)
-//   GET  /api/vault/:vid/meta               -> {m, n, network, addresses, claimed: [bool x n]}
+//   GET  /api/vault/:vid/meta               -> {m, n, network, addresses, audit, claimed: [bool x n]}
 //   PUT  /api/vault/:vid/item/:key          header x-slot-token, body = opaque string, write-once
 //   GET  /api/vault/:vid/item/:key
 //   GET  /api/vault/:vid/items?prefix=...   -> {items: {key: value}}
@@ -145,6 +145,10 @@ export function createRelay({ dataDir, now = () => Date.now(), verifyMember } = 
   function create(body, client) {
     if (!allow(client, "create", LIMITS.createPerHour, 3600_000)) return [429, { error: "rate limited" }];
     const { m, n, network, addresses } = body ?? {};
+    // Optional: the vault carries an audit key (docs section 15.2). The relay only records the flag so
+    // members know to derive the key; it holds no key and the flag grants nothing.
+    if (body?.audit !== undefined && typeof body.audit !== "boolean") return [400, { error: "invalid vault" }];
+    const audit = body?.audit === true;
     if (
       !Number.isInteger(m) || !Number.isInteger(n) ||
       m < 2 || m > n || n > LIMITS.maxMembers ||
@@ -161,7 +165,7 @@ export function createRelay({ dataDir, now = () => Date.now(), verifyMember } = 
       try { verifyMember(address, "item", "check", "00".repeat(32), "00".repeat(32)); } catch { return [400, { error: "invalid member address" }]; }
     }
     const vid = crypto.randomBytes(32).toString("hex");
-    const vault = { vid, m, n, network, addresses, tokenHashes: Array(n).fill(null), createdAt: now(), touchedAt: now(), items: {}, bytes: 0 };
+    const vault = { vid, m, n, network, addresses, audit, tokenHashes: Array(n).fill(null), createdAt: now(), touchedAt: now(), items: {}, bytes: 0 };
     save(vault);
     return [200, { vid }];
   }
@@ -243,7 +247,7 @@ export function createRelay({ dataDir, now = () => Date.now(), verifyMember } = 
     if (method === "GET" && parts[3] === "meta" && parts.length === 4) {
       return read(vid, client, (v) => [
         200,
-        { m: v.m, n: v.n, network: v.network, addresses: v.addresses, claimed: v.tokenHashes.map((h) => h !== null), createdAt: v.createdAt },
+        { m: v.m, n: v.n, network: v.network, addresses: v.addresses, audit: v.audit === true, claimed: v.tokenHashes.map((h) => h !== null), createdAt: v.createdAt },
       ]);
     }
     if (parts[3] === "item" && parts.length >= 5) {

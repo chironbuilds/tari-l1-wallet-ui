@@ -30,13 +30,15 @@ export interface VaultMeta {
   network: string;
   /** Member addresses in slot order, as the creator listed them. */
   addresses: string[];
+  /** True when the vault carries an audit key (derived by the members from the sealing key). */
+  audit?: boolean;
   claimed: boolean[];
 }
 
 /** Registers a vault by its members' addresses. No member secret is created or sent. */
 export async function createRelayVault(
   base: string,
-  params: { m: number; n: number; network: string; addresses: string[] },
+  params: { m: number; n: number; network: string; addresses: string[]; audit?: boolean },
 ): Promise<string> {
   const res = await call(base, "/create", {
     method: "POST",

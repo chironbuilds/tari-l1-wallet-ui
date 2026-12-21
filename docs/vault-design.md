@@ -323,7 +323,7 @@ What we did not do, or have not checked:
 ## 11. Not done, in rough order of importance
 
 1. Direct vault-to-vault migration, so retiring a member is one payment and not a payment out plus a deposit. Also: restart without the requester's click when a signer stalls, and a rate limit on requests per member (section 9, "Obstruction by one member").
-2. Bind the member list into the vault id (see section 9). Opt-in public history: the address binding (15.1) is client code only; the audit key (15.2) needs the wallet and relay wiring, a rebuilt wasm package, and a deposit-acceptance check.
+2. Bind the member list into the vault id (see section 9). Opt-in public history: the address binding (15.1) is client code only; the audit key (15.2) is built and still needs a live test and a deposit-acceptance check.
 3. Check that the deposit is confirmed before publishing a payment, and report it clearly.
 4. Keep local copies of deposit records and add a way to re-seed a new relay, so losing the relay cannot strand members.
 5. A review of: the plain-sum aggregation argument (3.2), the constant-message gate signatures (3.3), the wrap KDF input (5.3), and the three new primitives in `wallet.rs`.
@@ -334,9 +334,9 @@ What we did not do, or have not checked:
 
 ## 12. Testing
 
-Rust: 78 unit tests in `tari_l1_wasm` pass (12 of them for the audit key, section 15.4), plus the integration suites. New ones cover the member signatures (wrong address, purpose, message), key wrapping (only the addressed wallet opens it, bound to context, fresh per wrap), the derivations (stable per seed and vault, unrelated across vaults and wallets, not the spend key) and the waived receipt (a relay stripping or adding the flag breaks the round).
+Rust: 79 unit tests in `tari_l1_wasm` pass (13 of them for the audit key, section 15.4), plus the integration suites. New ones cover the member signatures (wrong address, purpose, message), key wrapping (only the addressed wallet opens it, bound to context, fresh per wrap), the derivations (stable per seed and vault, unrelated across vaults and wallets, not the spend key) and the waived receipt (a relay stripping or adding the flag breaks the round).
 
-Relay: 14 unit tests covering claims (wrong signer, takeover, replay across vault, slot and purpose), write-once, slot scoping, receipt tokens, key grammar, limits and expiry, a cancel key without a slot, and the arrival time returned with the item list.
+Relay: 15 unit tests covering claims (wrong signer, takeover, replay across vault, slot and purpose), write-once, slot scoping, receipt tokens, key grammar, limits and expiry, a cancel key without a slot, and the arrival time returned with the item list.
 
 End to end, `scripts/vault-e2e.mjs`, against a real relay process and the real wasm: 2-of-3, 3-of-5 and 5-of-7 payments, each run through the consensus internal-consistency validator; a partial payment whose change is spent by a different pair; cancel; concurrent session creation; refusal of a payment that differs from its request; the membership attacks listed in section 9; and the obstruction attacks (cancel by a non-signer, a forged join time, a session with a chosen quorum, and a stalled signer followed by a restart that completes without them).
 
@@ -458,7 +458,7 @@ Build it in stages and stop at any stage that does not pay for itself. A smaller
 
 A design in which Ootle holds the funds, with the withdrawal gated by an `m_of_n` access rule, was considered and is not proposed. The funds would be Ootle TARI that cannot return to L1, and their safety would depend on the contract and the Ootle validators instead of on L1 consensus.
 
-## 15. Making a vault's history and future payments public (15.2 built in Rust only; 15.1 proposal)
+## 15. Making a vault's history and future payments public (15.2 built; 15.1 proposal)
 
 By default a vault is private in two ways: nobody outside knows whose keys are in the script, and nobody outside can read the amounts. This section describes how a vault could choose to publish its history, and everything it does from then on, using keys that bind the vault to something an outsider can check. There are two separate parts, because they disclose different things.
 
@@ -493,7 +493,7 @@ Properties:
 
 Without it the amounts are hidden even from someone who knows the script: a deposit's blinding factor was chosen at random by the funder and a change output's at random in the session, and both reached the members only through items sealed under `K`.
 
-This part is built in the Rust crate (`tari-l1-wasm`, branch `vault-hardening`). It is **not wired into the wallet or relay yet**, and the wasm package has not been rebuilt and vendored.
+This part is built: in the Rust crate (`tari-l1-wasm`, branch `vault-hardening`), in the wallet (a "Make amounts auditable" option when creating a vault, an audit card, an audit ledger and an "Audit a vault" page) and in the relay (it records a boolean flag, nothing else). The wasm package was rebuilt and vendored. It has **not been run against a live network**, and it is **not deployed**: the wallet and relay running at universe.tari.mw do not have it yet.
 
 **Design as built**
 
@@ -502,6 +502,8 @@ This part is built in the Rust crate (`tari-l1-wasm`, branch `vault-hardening`).
 3. **Deposits.** The funder builds the deposit to a one-sided address whose view key is `A`, so Tari's own stealth derivation encrypts it to `A`: with sender offset `o`, `dh = o*A`, and the mask and encryption key come from `dh`. The funder cannot recover the mask with their own wallet any more, so it takes the audit secret (`withAuditSecret`) and fails if it is missing, rather than return a deposit record nobody can spend.
 4. **Change.** The assembler derives the change mask from `dh = change_offset * A`, and encrypts the change with the derived key instead of a throwaway one. Every signer that holds the audit secret checks in `review`, `approve` and the assembler's `finalize` that the change output opens, under `a`, to exactly the session's amount and mask. **A signer without the secret refuses any sweep that has change** (it fails closed). A sweep with no change needs no secret. A coordinator who encrypts the change with a throwaway key is refused.
 5. **Reading.** `vaultAuditOpen(policy, a, output)` computes `dh = a*O` from the output's on-chain sender offset, decrypts, and checks the mask and the commitment. It returns the amount and the mask, or nothing if the output is not this vault's, was not built for `A`, or does not open as claimed.
+
+**The ledger: incoming and outgoing.** The audit holder reads the chain with `vaultAuditProbe` (the three fields a block scan returns for an output) and confirms each hit against the full output's script. Incoming is each readable vault output, which is a deposit. Outgoing is a spend of one of them: the scan reports spends only as the hash of the consumed output, grouped by block and not by transaction, so the amount that left is the value spent minus the change that came back in the same block. That figure is the payment plus the network fee; the two cannot be separated from the scan alone. A deposit mined in the same block as a spend of the vault is counted as change. A member copies an *audit package* (policy record and secret) from the audit card, and an outside auditor pastes it into "Audit a vault".
 
 **Can the audit-key holder see where each payment was spent?** Partly. They can read every amount that enters or leaves the vault, and each payment's amount (the input minus the change minus the fee). They cannot read who was paid: the recipient output is encrypted to the recipient's view key. Which transaction spent which vault output is already public on L1 without any key. A group that wants to show a recipient can publish that payment's recipient address and proofs; a public verifier for that is not specified.
 
@@ -543,7 +545,9 @@ Findings:
 - **Completeness (medium, by design).** Unaudited deposits stay unreadable, so an auditor can be shown a balance lower than the truth, and members can create such deposits deliberately. The audit key proves what it can read, not that it read everything. A deposit-acceptance check would close it.
 - **Availability (low).** If one member's wallet lacks the secret, payments with change cannot reach that member's approval. This is fail-closed on purpose.
 - **Redundant check (info).** In `audit_open` the commitment check after decryption is redundant, because the encrypted data is bound to the commitment, and no test can tell it apart. It is kept as defence in depth.
-- **Not tested:** the wallet and relay wiring (not built), a browser run, the vendored wasm package (not rebuilt), a mainnet or Esmeralda funding transaction with an audit policy accepted by a real node, and any outside review.
+- **Ledger limits (low).** Outgoing amounts include the fee and cannot be tied to one payment. A block is the unit, so two vault spends in one block are summed. Recipients are never shown.
+- **Tested:** the whole flow headlessly against a real relay and the real wasm (create an audit vault, derive the key, enrol, deposit, pay with change, finalise through the consensus validator, read the change, refuse without the secret), and the ledger on blocks built from those real outputs.
+- **Not tested:** the screens in a browser, the ledger against real blocks from a node (the scan call and the full-output script comparison are written but unrun, and the script encoding the node returns has not been compared with ours), a funding transaction with an audit policy accepted by a real node, and any outside review.
 
 ## Appendix A. Relay protocol
 

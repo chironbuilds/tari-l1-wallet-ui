@@ -12,6 +12,7 @@ import {
 import { refreshSetup, wasm, type Unlocked } from "../../lib/vault/runtime";
 import { linkUrl } from "../../lib/vault/links";
 import { PaymentCard } from "./PaymentCard";
+import { AuditLedger, encodeAuditPackage } from "./AuditLedger";
 import { Note, Step, usePoll } from "./shared";
 
 const FEE_PER_GRAM = 5n;
@@ -164,6 +165,8 @@ function Ready({ entry, onBack, openSid }: { entry: Unlocked; onBack: () => void
         ))}
       </Card>
 
+      {ctx.audit && <AuditCard audit={ctx.audit} record={ctx.setup.record!} createdAt={vault.createdAt} />}
+
       {mode === "home" && (
         <div className="flex flex-wrap gap-2.5">
           <Button onClick={() => setMode("fund")}><Coins size={15} /> Add funds</Button>
@@ -189,6 +192,41 @@ function Ready({ entry, onBack, openSid }: { entry: Unlocked; onBack: () => void
         ))}
       </div>
     </div>
+  );
+}
+
+function AuditCard({ audit, record, createdAt }: { audit: { secretHex: string; publicHex: string }; record: string; createdAt: number }) {
+  const [shown, setShown] = useState(false);
+  const pkg = { record, secretHex: audit.secretHex, createdAt };
+  return (
+    <>
+    <Card className="space-y-2 p-4">
+      <p className="text-xs font-semibold tracking-wider text-zinc-500 uppercase">Audit key</p>
+      <p className="text-xs text-zinc-500">
+        The audit key reads the amount of every deposit, payment and change in this vault. It does not show who was paid and it cannot
+        spend. Sharing it cannot be undone: it covers this vault's whole past and future. Anyone you give it to can read amounts for good.
+      </p>
+      <div className="flex items-center justify-between gap-2">
+        <code className="min-w-0 truncate text-[11px] text-zinc-500">public {audit.publicHex}</code>
+        <CopyButton text={audit.publicHex} />
+      </div>
+      {shown ? (
+        <div className="flex items-center justify-between gap-2">
+          <code className="min-w-0 truncate text-[11px] text-zinc-500">secret {audit.secretHex}</code>
+          <CopyButton text={audit.secretHex} />
+        </div>
+      ) : (
+        <Button variant="outline" onClick={() => setShown(true)}>Show the audit secret</Button>
+      )}
+      {shown && (
+        <div className="flex items-center justify-between gap-2">
+          <span className="text-xs text-zinc-500">Audit package for an auditor (policy + secret)</span>
+          <CopyButton text={encodeAuditPackage(pkg)} />
+        </div>
+      )}
+    </Card>
+    <AuditLedger pkg={pkg} />
+    </>
   );
 }
 
@@ -238,6 +276,8 @@ function Fund({ entry, onDone }: { entry: Unlocked; onDone: () => void }) {
         if (!handle) throw new Error("One of your coins is not ready to spend. Wait for the wallet to finish syncing.");
         builder.addInput(handle);
       }
+      // A vault with an audit key is funded so that the audit key can read the deposit.
+      if (ctx.audit) builder.withAuditSecret(ctx.audit.secretHex);
       builder.withAmount(amountMicro);
       builder.withFee(fee);
       const built = JSON.parse(builder.build()) as { transactionJson: string; outputJson: string; inputMaskHex: string };

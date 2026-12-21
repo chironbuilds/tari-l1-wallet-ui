@@ -334,6 +334,11 @@ export class WasmVaultAssembler {
      * change, the change amount and mask, which every member of the group needs).
      */
     sessionJson(): string;
+    /**
+     * Gives the assembler the vault's audit secret. `finalize` re-runs the same review as a signer,
+     * including the audit check on change, so it needs the secret for an audit policy.
+     */
+    setAuditSecret(secret_hex: string): void;
     static validateFinal(record: string, transaction: string, height: bigint): void;
     /**
      * Declares that this payment goes ahead without the recipient wallet's receipt. Must be called
@@ -371,6 +376,11 @@ export class WasmVaultFundingBuilder {
      */
     withAmount(amount_micro: bigint): void;
     /**
+     * Gives the builder the vault's audit secret. Needed, and checked against the policy, when the
+     * vault has an audit key.
+     */
+    withAuditSecret(secret_hex: string): void;
+    /**
      * Sets the total transaction fee in micro-Minotari, not a per-gram rate.
      */
     withFee(fee_micro: bigint): void;
@@ -398,6 +408,10 @@ export class WasmVaultSigner {
      * Signs a proof of possession over the policy enrollment id.
      */
     enrollmentProof(members_json: string, threshold: number): string;
+    /**
+     * As `enrollmentProof`, for a policy that carries an audit public key.
+     */
+    enrollmentProofWithAudit(members_json: string, threshold: number, audit_key_hex: string): string;
     /**
      * Exports the member secret for sealed backup. Do not leave this value in JS state.
      */
@@ -427,6 +441,12 @@ export class WasmVaultSigner {
      * Independently reviews the proposed sweep. Returns display data only.
      */
     review(session_json: string, proposal_json: string): string;
+    /**
+     * Gives this signer the vault's audit secret. It must match the audit key in the bound policy.
+     * With it the signer checks, before approving, that any change output can be read with the
+     * audit key. Without it, a signer refuses any sweep with change under an audit policy.
+     */
+    setAuditSecret(secret_hex: string): void;
     /**
      * Produces the script/metadata partial. Consumes the signer's one-time nonces.
      */
@@ -657,6 +677,15 @@ export function calculateFee(fee_per_gram_micro: bigint, num_kernels: number, nu
 export function commitValue(blinding_factor_hex: string, value: bigint): string;
 
 /**
+ * The vault's audit key pair, derived from the sealing key `K` (which every member holds and the
+ * relay never sees) and the vault id. Every member derives the same pair, so nothing has to be
+ * agreed or delivered. The audit secret cannot be used to recover `K` (one-way hash), and it is a
+ * different scalar from every signing key (a separate domain), so it can read amounts and do
+ * nothing else. Returns `{secretHex, publicHex}`.
+ */
+export function deriveVaultAudit(network: string, sealing_key_hex: string, vault_id_hex: string): string;
+
+/**
  * The commitment-generator fingerprint a challenge must carry (hex).
  */
 export function ggbp1GeneratorFingerprint(): string;
@@ -681,6 +710,27 @@ export function openValue(blinding_factor_hex: string, value: bigint, commitment
  * Parses a human-readable Minotari amount string (e.g. "12.345678 T" or "1234567") into micro-Minotari.
  */
 export function parseAmount(s: string): bigint;
+
+/**
+ * What the audit secret can read from one vault output: `{valueMicro, maskHex}`, or `null` if the
+ * output is not this vault's or was not built for the audit key. It reads the amount and the
+ * blinding factor and does nothing else.
+ */
+export function vaultAuditOpen(policy_record: string, audit_secret_hex: string, output_json: string): string;
+
+/**
+ * First step of an audit scan: reads an output from the three fields the chain scan returns
+ * (commitment, encrypted data, sender offset key, all hex). Returns the amount in micro-units as a
+ * string, or `null` if the output was not built for this audit secret. The caller must confirm
+ * every hit against the full output with `vaultAuditOpen`, which also checks the vault script.
+ */
+export function vaultAuditProbe(audit_secret_hex: string, commitment_hex: string, encrypted_data_hex: string, sender_offset_hex: string): string;
+
+/**
+ * The consensus bytes (hex) of a policy's vault script, so a chain scan can tell a vault output
+ * from any other output by comparing the script of the full output it fetched.
+ */
+export function vaultScriptHex(policy_record: string): string;
 
 /**
  * Encrypts to an address: returns `{ephemeralPubHex, sharedHex}`. `sharedHex` is a 256-bit secret

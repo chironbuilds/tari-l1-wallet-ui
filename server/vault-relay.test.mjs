@@ -184,3 +184,14 @@ test("items listing carries the relay's own arrival time, not the writer's", () 
   assert.equal(Object.keys(items).length, 2);
   assert.ok(times[`pay/${pid}/join/slot1`] - times[`pay/${pid}/join/slot2`] === 5_000);
 });
+
+test("the audit flag is recorded, defaults to off, and must be a boolean", () => {
+  const relay = createRelay({ now: () => 1_000_000, verifyMember });
+  const addresses = Array.from({ length: 3 }, address);
+  const make = (extra) => relay.handle("POST", "/api/vault/create", {}, JSON.stringify({ m: 2, n: 3, network: "esmeralda", addresses, ...extra }), "ip" + Math.random());
+  const meta = (vid) => relay.handle("GET", `/api/vault/${vid}/meta`, {}, "", "ip1")[1];
+  assert.equal(meta(make({})[1].vid).audit, false);
+  assert.equal(meta(make({ audit: true })[1].vid).audit, true);
+  assert.equal(meta(make({ audit: false })[1].vid).audit, false);
+  for (const bad of ["true", 1, null, {}]) assert.equal(make({ audit: bad })[0], 400, `audit=${JSON.stringify(bad)} accepted`);
+});
