@@ -1,0 +1,578 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Shared vaults: design, reasoning and threat model | Tari L1 Wallet</title>
+<meta name="description" content="Design, key derivations, protocols, threat model and RFC-8001/0204 compliance for m-of-n shared vaults on the Tari L1 wallet (Esmeralda).">
+<style>
+:root{--bg:#fff;--fg:#17171c;--mut:#5d5d6b;--line:#e3e3ea;--code:#f3f3f7;--acc:#6d3ff5}
+@media(prefers-color-scheme:dark){:root{--bg:#0f0f14;--fg:#ececf2;--mut:#9a9aab;--line:#2a2a36;--code:#1a1a23;--acc:#a58bff}}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--fg);font:16px/1.65 system-ui,-apple-system,Segoe UI,Roboto,sans-serif}
+main{max-width:880px;margin:0 auto;padding:32px 20px 80px}
+nav{max-width:880px;margin:0 auto;padding:20px 20px 0;font-size:14px}nav a{color:var(--acc);text-decoration:none}
+h1{font-size:2rem;line-height:1.25;margin:.4em 0 .6em}h2{font-size:1.4rem;margin:2.2em 0 .6em;padding-top:.6em;border-top:1px solid var(--line)}h3{font-size:1.1rem;margin:1.6em 0 .4em}
+p,li{color:var(--fg)}a{color:var(--acc)}hr{border:0;border-top:1px solid var(--line);margin:2em 0}
+code{background:var(--code);padding:.1em .35em;border-radius:5px;font:0.88em ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
+pre{background:var(--code);padding:14px 16px;border-radius:10px;overflow:auto}pre code{background:none;padding:0}
+table{border-collapse:collapse;width:100%;display:block;overflow-x:auto;margin:1em 0;font-size:.92rem}
+th,td{border:1px solid var(--line);padding:8px 10px;text-align:left;vertical-align:top}th{background:var(--code)}
+blockquote{margin:1em 0;padding:.2em 1em;border-left:3px solid var(--acc);color:var(--mut)}
+</style></head><body>
+<nav><a href="/">&larr; Tari L1 Wallet</a></nav>
+<main>
+<h1>Shared vaults (m-of-n) on the Tari L1 wallet: design, reasoning and threat model</h1>
+<p>Status: implemented and deployed on Esmeralda (testnet) only. Wasm: <code>chironbuilds/tari-l1-wasm</code>
+branch <code>vault-hardening</code> (PR #4). Wallet + relay: this repo, branch <code>vault-esmeralda</code>.</p>
+<p>This document says what the system does, why each choice was made, what an attacker can and
+cannot do, and what is still open. Where something is untested or a known weakness, it says so.</p>
+<hr>
+<h2>1. Goals and non-goals</h2>
+<p>Goals</p>
+<ol>
+<li>A group of 3 to 12 people holds XTM that can only move when <strong>m of them approve</strong> (2 ≤ m ≤ n ≤ 12).
+Fewer than m cannot spend, ever, whatever the server does.</li>
+<li><strong>No trust in any server.</strong> The relay is a mailbox. Everything it stores is encrypted or
+verified by the clients; the worst it can do is refuse to deliver.</li>
+<li><strong>No secret handed between people.</strong> Membership is the member&#39;s own wallet address. Nobody
+(creator, relay, other members) ever holds another member&#39;s key material.</li>
+<li><strong>Recoverable from the wallet seed.</strong> Clearing the browser or moving device must not lose a
+membership.</li>
+<li><strong>Easy to use.</strong> Create with a list of addresses, share one link, approve with one click.</li>
+<li>Payments of any amount, with change returning to the vault.</li>
+</ol>
+<p>Non-goals (for now)</p>
+<ul>
+<li>Mainnet. The UI is limited to Esmeralda until the open items in section 11 are closed.</li>
+<li>Key rotation / changing the member set of an existing vault (move funds to a new vault instead).</li>
+<li>Hiding that a vault exists on-chain. The vault script is visible and recognisable (see 8.9).</li>
+<li>Protecting against a compromised wallet seed (see 8.6).</li>
+</ul>
+<hr>
+<h2>2. Components</h2>
+<table>
+<thead>
+<tr>
+<th>Component</th>
+<th>Where</th>
+<th>Role</th>
+</tr>
+</thead>
+<tbody><tr>
+<td><code>tari_l1_wasm</code> (Rust → wasm)</td>
+<td><code>tari-l1-wasm</code> repo, <code>src/vault/*</code>, <code>src/wallet.rs</code></td>
+<td>All cryptography: signer, assembler, round protocol, membership signatures, key wrapping, derivations.</td>
+</tr>
+<tr>
+<td>Vault client</td>
+<td><code>src/lib/vault/*</code></td>
+<td>Protocol driver (<code>flow.ts</code>), membership (<code>membership.ts</code>), relay client (<code>relay.ts</code>), AES-GCM sealing (<code>crypto.ts</code>), runtime/unlock (<code>runtime.ts</code>). Pure of React so it can be tested headlessly.</td>
+</tr>
+<tr>
+<td>UI</td>
+<td><code>src/components/vault/*</code></td>
+<td>Create, join, deposit, request/approve payment, cancel, restart.</td>
+</tr>
+<tr>
+<td>Relay</td>
+<td><code>server/vault-relay.js</code></td>
+<td>Dependency-free Node mailbox: write-once items, address registry, signature-checked slot claims, limits.</td>
+</tr>
+<tr>
+<td>Chain</td>
+<td>Esmeralda base node</td>
+<td>Holds the vault UTXO under a <code>CheckMultiSigVerifyAggregatePubKey</code> script. Validates the final transaction.</td>
+</tr>
+</tbody></table>
+<p>The relay is stateless with respect to funds. The money is on-chain; the relay only carries
+messages between members.</p>
+<hr>
+<h2>3. Key material and derivations</h2>
+<p>Everything a member needs comes from their <strong>wallet seed</strong> plus public data. Nothing is stored
+in the browser that cannot be re-derived or re-fetched.</p>
+<table>
+<thead>
+<tr>
+<th>Value</th>
+<th>How it is obtained</th>
+<th>Who can know it</th>
+</tr>
+</thead>
+<tbody><tr>
+<td>Wallet spend key <code>s</code></td>
+<td>the wallet&#39;s own</td>
+<td>the member only</td>
+</tr>
+<tr>
+<td><strong>Vault signing key</strong> <code>k_vault</code></td>
+<td><code>from_uniform_bytes(Blake2b-512(&quot;outruna-vault-signer-v1&quot; ‖ network ‖ s ‖ vault_id))</code></td>
+<td>the member only</td>
+</tr>
+<tr>
+<td><strong>Relay token</strong> <code>t</code></td>
+<td>same construction, domain <code>&quot;outruna-vault-relay-token-v1&quot;</code></td>
+<td>the member only; relay stores <code>SHA-256(t)</code></td>
+</tr>
+<tr>
+<td>Member signature (login-free auth, binding)</td>
+<td>wallet spend-key Schnorr over <code>&quot;outruna-vault-member-v1:&quot; ‖ network ‖ &quot;:&quot; ‖ purpose ‖ &quot;:&quot; ‖ message</code>, purpose ∈ {<code>item</code>, <code>bind</code>}</td>
+<td>verifiable by anyone from the address</td>
+</tr>
+<tr>
+<td><strong>Sealing key</strong> <code>K</code> (AES-256-GCM)</td>
+<td>random, made by the creator, delivered to each member by ECDH to their address (below)</td>
+<td>creator + members; never the relay</td>
+</tr>
+<tr>
+<td>Receipt token (recipient flow)</td>
+<td>random per payment, in a link fragment</td>
+<td>the recipient</td>
+</tr>
+</tbody></table>
+<p>Design reasons</p>
+<ul>
+<li><strong>Why a derived key and not the address key itself?</strong> The address (spend) key controls the
+member&#39;s whole wallet. A bug in the multi-party signing code should not be able to put the
+wallet at risk, and the vault script is public: if it contained the address key, anyone could see
+that address in every vault it joins. A per-vault derived key keeps vaults unlinkable from one
+another and from the wallet&#39;s address.</li>
+<li><strong>Why derive rather than generate and store?</strong> A stored key is lost with the browser cache.
+Derivation from the seed means &quot;restore wallet, open the link&quot; restores the membership.
+Cost: a compromised seed also yields every vault key (see 8.6). This is accepted because that
+seed already controls the member&#39;s other funds.</li>
+<li><strong>Domain separation.</strong> Each derivation and each signed message carries its own tag, the network
+byte, and (where relevant) the vault id, so a value made for one purpose, vault, slot or network
+is useless for another. Purposes are a closed whitelist in Rust (<code>item</code>, <code>bind</code>); anything else
+is refused, including the recipient-receipt format, so member signatures cannot be replayed as
+receipts or vice versa.</li>
+</ul>
+<h3>Sealing-key delivery</h3>
+<p>The creator wraps <code>K</code> once per member (including themselves, so a recovered wallet can re-fetch it):</p>
+<pre><code>e  = random scalar,  E = e·G
+shared = Blake2b-256(&quot;outruna-vault-wrap-v1:&quot; ‖ ctx ‖ &quot;:&quot; ‖ compress(e·A_member))   ctx = &quot;vault:&lt;vid&gt;:to:&lt;slot&gt;&quot;
+item   = { E, AES-GCM(shared, aad = &quot;&lt;vid&gt;|keys/to-&lt;slot&gt;&quot;, {k: K}) }
+</code></pre>
+<p>The member computes <code>s·E</code> (equal to <code>e·A_member</code>) and derives the same <code>shared</code>. Only the holder of
+the address key can open their copy. A fresh <code>e</code> is used for every wrap.</p>
+<hr>
+<h2>4. Protocols</h2>
+<h3>4.1 Create</h3>
+<ol>
+<li>Creator enters the other members&#39; wallet addresses (their own is member 1, taken from the wallet).</li>
+<li><code>POST /create {m, n, network, addresses[]}</code>. The relay checks shape, that addresses are unique
+and real (the wasm rejects a malformed address), and returns a random 256-bit <code>vid</code>.</li>
+<li>Creator <strong>claims slot 0</strong>: derives <code>t</code>, sends <code>{slot, SHA-256(t), nonce, sig}</code> where <code>sig</code> is an
+<code>item</code>-purpose address-key signature over <code>claim:&lt;vid&gt;:&lt;slot&gt;:&lt;SHA-256(t)&gt;</code>. The relay verifies
+it against the address registered for that slot with the wallet&#39;s own wasm.</li>
+<li>Creator generates <code>K</code>, wraps it to all n addresses and writes <code>keys/to-&lt;slot&gt;</code> items.</li>
+<li>Creator publishes their vault public key with a binding signature (4.2) and shares <strong>one link</strong>
+containing only the vault id.</li>
+</ol>
+<h3>4.2 Join (every other member, automatic)</h3>
+<ol>
+<li>Open the link with an unlocked wallet. The page loads the member list from the relay and finds
+the wallet&#39;s slot by comparing <strong>spend public keys</strong> (so address formatting does not matter).
+A wallet not on the list cannot join.</li>
+<li>Claim the slot (same signed claim as above; idempotent for the same token, so recovery works).</li>
+<li>Fetch and unwrap <code>keys/to-&lt;slot&gt;</code> → <code>K</code>. If the creator has not published yet the screen says
+so and retries.</li>
+<li>Derive <code>k_vault</code>, publish <code>setup/slot&lt;i&gt;/pub = {pub, label, bind}</code> where
+<code>bind</code> = address-key signature (purpose <code>bind</code>) over <code>bind:&lt;vid&gt;:&lt;slot&gt;:&lt;pub&gt;</code>.</li>
+<li>Every client accepts a <code>pub</code> only if <code>bind</code> verifies against <code>addresses[slot]</code>. So a key can only
+occupy a slot if that slot&#39;s wallet signed it. The creator and relay cannot seat a key of their
+own choosing.</li>
+<li>When all n verified keys are present, each member publishes an <strong>enrolment proof</strong>
+(proof of possession over the ordered key set and m). When all proofs verify, the policy record
+is complete and every signer binds to it. There is nothing for a human to confirm.</li>
+</ol>
+<p>The earlier design had members compare short fingerprints by phone. Binding signatures replace
+that: the check is cryptographic and automatic.</p>
+<h3>4.3 Deposit</h3>
+<p>The funder builds an output paying to the vault script. The funding output is a stealth one-sided
+output to the funder&#39;s own address carrying the vault script, so the funder can recover its mask.
+The output JSON, input mask and value are written as a <code>dep/&lt;id&gt;</code> item (sealed) so other members
+can later spend it. The wallet scanner ignores outputs whose script starts with opcode <code>0xb4</code>
+(the vault script), so a deposit is not counted as the funder&#39;s spendable balance.</p>
+<h3>4.4 Payment</h3>
+<p>A payment is a <strong>request</strong> that becomes a <strong>signing session</strong> once m members approve.</p>
+<ol>
+<li>Any member creates a request (<code>pay/&lt;pid&gt;/terms</code>): deposit, recipient, amount, fee. Change goes
+back to the vault.</li>
+<li><strong>Approving = joining.</strong> Each approval is <code>pay/&lt;pid&gt;/join/slot&lt;i&gt;</code>. The first m approvals (ordered
+by time, then slot) form the quorum. The session (<code>sweep/&lt;pid&gt;/meta</code>) is created write-once by
+whichever member&#39;s client notices, so concurrent creators cannot produce two sessions.</li>
+<li>Before approving, the member&#39;s client recomputes the terms from the request and compares them
+to what its own signer reviews (recipient, amount, fee). On any difference it refuses
+(&quot;This payment differs from what was requested&quot;).</li>
+<li>Round (WASM): each quorum member publishes a <strong>commitment</strong> (<code>commit</code>) then a <strong>reveal</strong>
+(<code>reveal</code>) of its nonce/DH contribution; the assembler derives the recipient&#39;s stealth output
+from the signers&#39; reveals; a <strong>proposal</strong> is published; each signer verifies the proposal against
+the session terms and publishes a <strong>gate</strong> signature (approval) and then a <strong>partial</strong> signature;
+any member <strong>finalises</strong> the aggregate, checks it against the consensus validator locally and
+submits it.</li>
+<li>Commit-before-reveal prevents a late signer from choosing contributions after seeing others&#39;
+(rogue-key and nonce-grinding attacks). Secret nonces never leave the signer&#39;s memory.</li>
+<li>The recipient receipt (recipient proves their wallet can recover the output) is <strong>optional</strong> and
+off by default. Whether it is required is bound into the round context hash, so a relay cannot
+add or strip the requirement mid-round.</li>
+<li>Cancel: any member can cancel an unfinished payment (<code>sweep/&lt;pid&gt;/cancel</code>); a fully signed
+payment cannot be cancelled.</li>
+<li>If a browser reloads mid-round the secret nonces are gone by design; the UI offers
+&quot;Start this payment again&quot;, which cancels and re-creates it with the same terms.</li>
+</ol>
+<h3>4.5 Change</h3>
+<p>A partial payment spends the whole deposit and returns the remainder to a new vault output. The
+change output is built by the coordinator alone from public data plus the group key; once the
+transaction is accepted it is exposed as a new deposit (<code>chg-…</code>) that another quorum can spend.</p>
+<hr>
+<h2>5. The relay</h2>
+<p>Storage: JSON file per vault. Items are opaque strings. Keys match <code>^[a-z0-9][a-z0-9._/-]{0,95}$</code>.</p>
+<table>
+<thead>
+<tr>
+<th>Endpoint</th>
+<th>Auth</th>
+</tr>
+</thead>
+<tbody><tr>
+<td><code>POST /create</code></td>
+<td>none; 20 creates/hour/IP; strict body validation</td>
+</tr>
+<tr>
+<td><code>POST /:vid/claim</code></td>
+<td>address-key signature (checked with wasm), write-once per slot</td>
+</tr>
+<tr>
+<td><code>GET /:vid/meta</code></td>
+<td>knowing the 256-bit vault id</td>
+</tr>
+<tr>
+<td><code>PUT /:vid/item/:key</code></td>
+<td><code>x-slot-token</code> whose SHA-256 matches a claimed slot; keys under <code>…/slot&lt;i&gt;/…</code> additionally require slot i&#39;s token; <code>r/&lt;sid&gt;/…</code> requires that sweep&#39;s receipt token; <strong>write-once</strong> (identical retry is fine)</td>
+</tr>
+<tr>
+<td><code>GET …/item</code>, <code>GET …/items?prefix=</code></td>
+<td>knowing the vault id</td>
+</tr>
+</tbody></table>
+<p>Limits: 64 KB per item, 600 items and 6 MB per vault, 120 writes/min and 900 reads/min per client,
+90-day idle expiry. Origins are an exact allow-list. TLS terminates at nginx; the Node process
+listens on loopback.</p>
+<p>Why a relay at all: members are rarely online together, so something has to hold messages. Making
+it dumb (no keys, no authority) is what lets it be replaced by anyone. A new relay needs only the
+<code>verifyVaultMember</code> wasm and the vault&#39;s items.</p>
+<hr>
+<h2>6. Trust model: what each party can see and do</h2>
+<table>
+<thead>
+<tr>
+<th>Party</th>
+<th>Can see</th>
+<th>Can do</th>
+<th>Cannot do</th>
+</tr>
+</thead>
+<tbody><tr>
+<td>Relay operator</td>
+<td>addresses, token hashes, ciphertext, item sizes/timing, which slots are active</td>
+<td>withhold/delay messages, delete data, squat unwritten keys using a token it has seen</td>
+<td>read amounts/recipients, forge a member&#39;s signature, spend, impersonate a member&#39;s key, seat a key</td>
+</tr>
+<tr>
+<td>Creator</td>
+<td><code>K</code> (so amounts/recipients/terms), the member list they chose</td>
+<td>choose who the members are; publish different <code>K</code> to different members (splits the vault: a denial of service)</td>
+<td>spend alone, replace another member&#39;s key, see anyone&#39;s signing key</td>
+</tr>
+<tr>
+<td>Member</td>
+<td><code>K</code>, everyone&#39;s public keys, all vault messages</td>
+<td>approve/cancel, refuse to sign</td>
+<td>spend without m−1 others, speak for another slot</td>
+</tr>
+<tr>
+<td>Recipient</td>
+<td>their own receipt link</td>
+<td>confirm receipt (optional)</td>
+<td>see the vault</td>
+</tr>
+<tr>
+<td>Passive chain observer</td>
+<td>the vault script, keys inside it, amounts if not stealth-hidden</td>
+<td>recognise a vault</td>
+<td>link member keys to wallets (they are derived, not addresses)</td>
+</tr>
+</tbody></table>
+<hr>
+<h2>7. Why these choices (alternatives considered)</h2>
+<table>
+<thead>
+<tr>
+<th>Decision</th>
+<th>Alternative</th>
+<th>Why this one</th>
+</tr>
+</thead>
+<tbody><tr>
+<td>Membership by address</td>
+<td>creator mints per-member secret links</td>
+<td>Links leak, are forwarded, and made the creator a custodian of every member&#39;s secret. Addresses are public and the wallet proves control.</td>
+</tr>
+<tr>
+<td>Derived vault key</td>
+<td>random key in browser storage + passphrase</td>
+<td>Lost with the cache; a second secret to remember.</td>
+</tr>
+<tr>
+<td>Derived vault key</td>
+<td>sign with the address key</td>
+<td>Wallet-wide blast radius; links vaults together on-chain.</td>
+</tr>
+<tr>
+<td>Relay token derived + claimed by signature</td>
+<td>creator-registered tokens; or relay login sessions</td>
+<td>The creator would hold member tokens; sessions add state and a server that verifies on every request. A one-time claim is enough because content is verified by clients anyway.</td>
+</tr>
+<tr>
+<td>Per-member ECDH key delivery</td>
+<td>key in invite link; or one shared passphrase</td>
+<td>No secret in links. Only the addressed wallet can open its copy.</td>
+</tr>
+<tr>
+<td>Binding signatures</td>
+<td>fingerprint read-out</td>
+<td>Automatic and not forgeable by the creator/relay; humans skip checks.</td>
+</tr>
+<tr>
+<td>Approve = join</td>
+<td>separate &quot;join&quot; then &quot;approve&quot;</td>
+<td>One click; the quorum forms from the first m willing members.</td>
+</tr>
+<tr>
+<td>Receipt optional</td>
+<td>mandatory recipient confirmation</td>
+<td>The receipt proves only that the recipient wallet can <em>recover</em> the output, not that the output is correctly locked; every signer already verifies the output&#39;s script derivation. It was an extra step with little security value; it is still available per payment.</td>
+</tr>
+<tr>
+<td>m-of-n script, no key sharding</td>
+<td>shared-commitment / Pedersen-VSS sharding</td>
+<td>See section 9.</td>
+</tr>
+</tbody></table>
+<hr>
+<h2>8. Threat model and attack vectors</h2>
+<p>Each item: attack → defence → residual risk.</p>
+<h3>8.1 Malicious or compromised relay</h3>
+<ul>
+<li><em>Read the data</em>: everything is AES-256-GCM under <code>K</code>, which the relay never gets (wrapped
+to member addresses). It sees metadata (sizes, timing, activity).</li>
+<li><em>Modify or swap an item</em>: AEAD with <code>aad = &quot;&lt;vid&gt;|&lt;key&gt;&quot;</code>, so a ciphertext moved to another key
+fails to open (tested). Items are write-once; later conflicting writes are refused.</li>
+<li><em>Forge protocol messages</em>: every message is verified in wasm (commitments, DH proofs, partial
+signatures, the proposal against session terms). A forged item fails verification and is ignored.</li>
+<li><em>Withhold, delay or delete</em>: denial of service only. <strong>Residual</strong>: nothing spends without m
+signatures, but a hostile relay can stop payments. Mitigation: run your own relay (section 5);
+funds remain safe on-chain.</li>
+<li><em>Serve different member lists to different joiners</em>: the list comes from the relay at join time.
+A joiner sees the list and their own entry, but a hostile relay could show a different list to
+different people (e.g. swap other members&#39; addresses for its own) and every victim&#39;s own check
+would still pass. <strong>Residual (open item, 11.1)</strong>: members should compare the list out-of-band, and
+the fix is to derive the vault id from the parameters (<code>vid = H(m, n, network, addresses)</code>) so the
+link itself commits to the list.</li>
+<li><em>Learn tokens and squat write-once keys</em>: the relay sees tokens in request headers. It can write
+junk under a slot&#39;s keys first, blocking that slot&#39;s honest write. <strong>Residual</strong>: liveness only.</li>
+</ul>
+<h3>8.2 Malicious creator</h3>
+<ul>
+<li><em>Seat their own key in someone&#39;s slot</em>: impossible; the key needs that slot&#39;s address-key <code>bind</code>
+signature, verified by all.</li>
+<li><em>Add themselves / extra members</em>: the list is the creator&#39;s to define; a joiner sees all
+members and may decline. Inherent to &quot;who is in the group&quot; being decided by someone.</li>
+<li><em>Give different sealing keys to different members</em>: members then cannot read each other, the
+vault stalls. Denial of service, not theft; detectable because items fail to open.</li>
+<li><em>Read the vault&#39;s metadata</em>: yes, the creator generated <code>K</code>. They cannot spend or see signing keys.
+(Design alternative, rejected for complexity: per-item envelopes so no one holds a long-lived <code>K</code>.)</li>
+</ul>
+<h3>8.3 Malicious member</h3>
+<ul>
+<li><em>Spend alone</em>: needs m partial signatures against the script&#39;s aggregate key.</li>
+<li><em>Write in another member&#39;s slot</em>: blocked by per-slot tokens; even if it got through, forged
+protocol messages fail wasm verification.</li>
+<li><em>Rogue-key attack on key aggregation</em>: each key is bound by an enrolment proof of possession, and
+contributions are commit-then-reveal.</li>
+<li><em>Nonce reuse / bias</em>: secret nonces are single-use, held in memory only, and a reload makes the
+round un-finishable rather than resumable.</li>
+<li><em>Block progress</em>: refuse to approve or sign. Any m of n suffices; the quorum is the first m approvers.</li>
+<li><em>Squat another member&#39;s <code>keys/to-&lt;n&gt;</code> before the creator writes it</em>: possible for a claimed member
+(write-once). Denial of service for that member only. <strong>Residual.</strong></li>
+<li><em>Fill the vault&#39;s 600-item budget with junk</em>: liveness only.</li>
+</ul>
+<h3>8.4 A payment that is not what the approver thinks (blind signing)</h3>
+<ul>
+<li>Approver&#39;s client recomputes the terms and compares to its own signer&#39;s review of the proposal;
+mismatch → refuse. Each signer separately verifies the proposal against the session terms, and the
+recipient output is derived from the recipient address and checked by every signer. The relay or a
+coordinating member cannot redirect funds without every honest signer noticing.</li>
+<li>UI shows recipient, amount and fee before approval. <strong>Residual</strong>: a user who approves without
+reading approves what they read; there is no hardware-wallet style second display.</li>
+</ul>
+<h3>8.5 Replay and cross-context attacks</h3>
+<ul>
+<li>Claim signature covers <code>vid</code>, slot and token hash. Bind covers <code>vid</code>, slot and public key. The
+member message prefix carries the network. Purposes are a closed whitelist. A signature cannot be
+reused for another vault, slot, network or purpose (unit and e2e tested).</li>
+<li>The round context hash binds the session terms and the receipt flag (the latter verified by a
+test), and each message is checked against the session it belongs to, so mixing messages from
+two sessions fails verification. I have not separately enumerated every field of the context.</li>
+</ul>
+<h3>8.6 Browser/device compromise and XSS</h3>
+<ul>
+<li>Derived keys exist only in wasm/JS memory while unlocked; secret nonces never persist.</li>
+<li>A script running in the wallet origin can use the wallet, so it can also derive vault keys.
+<strong>Residual</strong>: vault security is bounded by wallet-origin security. Compromise of the seed means
+compromise of every vault the seed belongs to, though funds still need m members.</li>
+<li>CSP / origin allow-listing on the relay reduces cross-site abuse. The site should keep a strict CSP.</li>
+</ul>
+<h3>8.7 Network and phishing</h3>
+<ul>
+<li>The invite link has no secret; a stolen or forwarded link only shows a vault id and, for non-members,
+an unusable join page.</li>
+<li>The relay base URL is a client setting, not in the link, so a crafted link cannot redirect a user
+to a hostile relay.</li>
+<li>A phishing site could present a fake wallet. That is the wallet&#39;s general problem; vaults add no
+new secret to steal.</li>
+</ul>
+<h3>8.8 Chain-level</h3>
+<ul>
+<li><em>Spending before the deposit confirms</em>: the node answers ORPHAN. <strong>Open (11.2)</strong>: the client
+should check confirmation first and say &quot;deposit not on chain yet&quot;. RFC-0204 also says a counterparty
+must wait for confirmation before accepting the contract.</li>
+<li><em>Double-spend by the funder before confirmation</em>: the funder can race a conflicting spend until
+the deposit is mined; members should wait for confirmations before treating funds as available.</li>
+<li><em>Fees</em>: the fee is estimated conservatively (1.5×); not yet validated against a live minimum on
+Esmeralda under congestion.</li>
+</ul>
+<h3>8.9 Privacy</h3>
+<ul>
+<li>The vault script and the keys inside it are public. Because the keys are per-vault derivations,
+they do not link to any member&#39;s address. The vault itself is recognisable (opcode <code>0xb4</code>).</li>
+<li>The relay learns member addresses (needed for slot claims). It does not learn amounts or recipients.</li>
+</ul>
+<h3>8.10 Loss and availability</h3>
+<ul>
+<li><em>Lose m members&#39; wallets</em>: funds are unspendable. Seed backups are the mitigation; recovery from
+a seed is automatic.</li>
+<li><em>Relay data lost</em> (crash, 90-day idle expiry): the on-chain funds are safe, but deposit records
+(the input blinding factor) live only on the relay. The funder can re-derive their own; other
+members cannot. <strong>Open (11.3)</strong>: local deposit copies and a re-seed tool.</li>
+<li><em>No rotation</em>: replacing a member means sweeping to a new vault, which needs m approvals.</li>
+</ul>
+<hr>
+<h2>9. Compliance with RFC-8001 (Multi-party Transactions) and RFC-0204</h2>
+<p>RFC-8001 (status Implemented, last modified 2026-07-16) is descriptive: it contains <strong>no
+MUST/SHOULD/MAY statements</strong> and no protocol steps beyond describing two ways to build multi-party
+outputs: a shared <strong>commitment</strong> (blinding factors summed, n-of-n) or a shared <strong>Tari Script</strong>,
+deferring script detail to RFC-0204 (&quot;Multi-party considerations&quot;). RFC-0204 lists three options:
+(1) an m-of-n script with no sharding of the spending key, (2) m-of-n script plus sharding, and
+(3) sharding with a NoOp script.</p>
+<table>
+<thead>
+<tr>
+<th>Aspect</th>
+<th>RFC</th>
+<th>This design</th>
+<th>Verdict</th>
+</tr>
+</thead>
+<tbody><tr>
+<td>Multi-party construction</td>
+<td>shared commitment or shared script</td>
+<td>shared <strong>script</strong></td>
+<td>consistent (option 1 of RFC-0204)</td>
+</tr>
+<tr>
+<td>Script</td>
+<td><code>CheckMultiSigVerifyAggregatePubkey(m-n keys, msg)</code> (RFC-0202)</td>
+<td><code>CheckMultiSigVerifyAggregatePubKey(m, n, keys, policy_id)</code></td>
+<td>consistent: same opcode family; the policy id binds the group</td>
+</tr>
+<tr>
+<td>Spending key sharding</td>
+<td>optional (options 2, 3)</td>
+<td>none: the blinding factor is known to the funder and shared sealed with members; authority lives in the script</td>
+<td>option 1 chosen deliberately</td>
+</tr>
+<tr>
+<td>m of n at spend time</td>
+<td>m parties produce the script input</td>
+<td>any m of n</td>
+<td>consistent</td>
+</tr>
+<tr>
+<td>Counterparty waits for confirmation</td>
+<td>descriptive caution</td>
+<td><strong>not enforced</strong> (gap 8.8)</td>
+<td>open item</td>
+</tr>
+<tr>
+<td>Aggregate looks like a normal transaction to nodes</td>
+<td>stated property</td>
+<td>the final transaction passes the consensus validator; the script and keys are visible on-chain</td>
+<td>partially: the vault script is recognisable</td>
+</tr>
+<tr>
+<td>Script offset / offset keys</td>
+<td>per-party offset sharding</td>
+<td>handled by the transaction assembly and validated by the consensus validator in tests</td>
+<td>consistent in effect; not independently audited against the RFC&#39;s equations</td>
+</tr>
+</tbody></table>
+<p>Conclusion: nothing in RFC-8001 is violated, because it states no requirements. The design follows
+the RFC-0204 &quot;m-of-n script without sharding&quot; option. It diverges from the RFC&#39;s n-of-n
+shared-commitment illustration on purpose: a shared commitment needs all n parties to spend, which
+is the opposite of m-of-n. The honest gaps are the confirmation-wait guard and the lack of an
+independent equation-by-equation audit of the offset handling against RFC-0204. We did not read
+RFC-0202 (the opcode definition) for this document.</p>
+<hr>
+<h2>10. Verification performed</h2>
+<ul>
+<li>Rust: 66 library tests plus all integration suites in <code>tari_l1_wasm</code> pass, including new suites for
+membership signatures (right/wrong address, purpose, message), key wrapping (only the addressed
+wallet opens it; context-bound; fresh per wrap), derivation (stable per seed+vault, unrelated
+across vaults/wallets, never the spend key), and the optional receipt (a relay stripping or adding
+the flag breaks the round).</li>
+<li>Relay: 12 unit tests (claims, takeover, replay across vault/slot/purpose, write-once, slot
+scoping, receipt tokens, key grammar, limits, expiry).</li>
+<li>End to end (<code>scripts/vault-e2e.mjs</code>): 2-of-3, 3-of-5 and 5-of-7 payments through the consensus
+validator; partial payment with change spent by a different pair; cancel; concurrent session
+creation; blind-signing refusal; membership adversarial checks (wrong wallet cannot claim; outsider
+cannot claim; second token refused; others cannot open a wrapped key; forged binding ignored;
+recovery re-derives the same key and token).</li>
+<li>Browser (real UI, local relay, three throwaway wallets): create, join (automatic), proof
+publication, wiped-storage recovery, Ready state.</li>
+</ul>
+<p>Not verified</p>
+<ul>
+<li>A payment through the new UI end to end (deposit scanning, request, approvals, broadcast on a real
+node). The headless test covers the logic; the UI path for payments was exercised before the
+membership redesign, not after.</li>
+<li>Mainnet sends with the rebuilt wasm (it is shared by every send).</li>
+<li>Joining from a second device with a restored seed.</li>
+<li>Behaviour under live fee minimums; a hostile relay under load; an external audit.</li>
+</ul>
+<hr>
+<h2>11. Open items (ordered by importance)</h2>
+<ol>
+<li><strong>Commit the member list into the vault id</strong> (<code>vid = H(params ‖ addresses)</code>) so a relay cannot
+show different lists to different joiners (8.1).</li>
+<li><strong>Check deposit confirmation before publishing</strong>, with a clear message (8.8).</li>
+<li><strong>Local deposit copies and a relay re-seed/export tool</strong>, so relay loss never strands non-funder
+members (8.10).</li>
+<li>Independent review of the offset/aggregation handling against RFC-0204/0202 and of the new
+Rust primitives (<code>signVaultMember</code>, <code>vaultWrapSecret</code>, <code>vaultUnwrapSecret</code>, derivations).</li>
+<li>Per-item envelopes (no long-lived <code>K</code> known to the creator) if metadata confidentiality against
+the creator matters.</li>
+<li>Rotation / member replacement flow.</li>
+<li>Live mainnet validation before enabling mainnet.</li>
+</ol>
+
+<hr><p style="color:var(--mut);font-size:.9rem">By Erebus Lab. Source: <code>docs/vault-design.md</code> in the wallet repository.</p>
+</main></body></html>
