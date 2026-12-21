@@ -137,6 +137,18 @@ export class VaultRelay {
     return (await json<{ items: Record<string, string> }>(res)).items;
   }
 
+  /** Like `items`, plus the relay's own arrival time (ms) for each key. */
+  async itemsTimed(prefix: string, sealKeyArg: CryptoKey | null = null): Promise<{ items: Record<string, unknown>; times: Record<string, number> }> {
+    const sealKey = sealKeyArg ?? this.key;
+    const res = await call(this.base, `/${this.vid}/items?prefix=${encodeURIComponent(prefix)}`);
+    const body = await json<{ items: Record<string, string>; times?: Record<string, number> }>(res);
+    const items: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(body.items)) {
+      try { items[k] = await open(sealKey, this.aad(k), v); } catch { /* wrong key or tampered: ignore */ }
+    }
+    return { items, times: body.times ?? {} };
+  }
+
   /** Decrypts every item under `prefix`. Items that fail authentication are dropped, never trusted. */
   async items(prefix: string, sealKeyArg: CryptoKey | null = null): Promise<Record<string, unknown>> {
     const sealKey = sealKeyArg ?? this.key;

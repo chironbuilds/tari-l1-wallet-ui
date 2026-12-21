@@ -164,3 +164,23 @@ test("unknown routes and methods", () => {
   assert.equal(relay.handle("DELETE", `/api/vault/${vid}/item/k`, {}, "", "ip")[0], 404);
   assert.equal(relay.handle("GET", `/api/other`, {}, "", "ip")[0], 404);
 });
+
+test("cancel must name the writer's slot: a bare cancel key is refused, another member's slot is refused", () => {
+  const { put, tokens } = setup();
+  const pid = "0123456789abcdef";
+  assert.equal(put(`sweep/${pid}/cancel`, tokens[0], "x")[0], 403, "bare cancel has no author");
+  assert.equal(put(`pay/${pid}/cancel`, tokens[0], "x")[0], 403);
+  assert.equal(put(`sweep/${pid}/slot1/cancel`, tokens[0], "x")[0], 403, "member 0 cannot write as member 1");
+  assert.equal(put(`sweep/${pid}/slot0/cancel`, tokens[0], "x")[0], 200);
+});
+
+test("items listing carries the relay's own arrival time, not the writer's", () => {
+  const { put, list, tokens, advance } = setup();
+  const pid = "0123456789abcdef";
+  put(`pay/${pid}/join/slot2`, tokens[2], JSON.stringify({ at: 0 }));
+  advance(5_000);
+  put(`pay/${pid}/join/slot1`, tokens[1], JSON.stringify({ at: 0 }));
+  const { items, times } = list(`pay/${pid}/`)[1];
+  assert.equal(Object.keys(items).length, 2);
+  assert.ok(times[`pay/${pid}/join/slot1`] - times[`pay/${pid}/join/slot2`] === 5_000);
+});

@@ -3,7 +3,7 @@ import { ArrowLeft, CheckCircle2, ShieldAlert } from "lucide-react";
 import { Badge, Button, Card, CopyButton } from "../ui";
 import { useToast } from "../toast";
 import { formatMicro, truncMiddle } from "../../lib/format";
-import { advanceSweep, cancelSweep, createPaymentRequest, ensureSession, joinPayment, readPayment, resolveDeposit, reviewTerms, type PaymentSummary, type SweepView, type VaultCtx } from "../../lib/vault/flow";
+import { advanceSweep, cancelSweep, createPaymentRequest, ensureSession, joinPayment, readPayment, resolveDeposit, reviewTerms, stalledSlots, type PaymentSummary, type SweepView, type VaultCtx } from "../../lib/vault/flow";
 import { linkUrl } from "../../lib/vault/links";
 import type { StoredVault } from "../../lib/vault/storage";
 import { PhaseBadge } from "./VaultHome";
@@ -120,10 +120,13 @@ export function PaymentCard({ ctx, vault, sid, onBack }: { ctx: VaultCtx; vault:
     try {
       const deposit = await resolveDeposit(ctx, summary.depositId);
       if (!deposit) throw new Error("the deposit for this payment is missing");
+      // Members who held the last attempt up are left out of the next one, so they cannot do it twice.
+      const exclude = new Set<number>(summary.request?.terms.exclude ?? []);
+      if (view) for (const slot of stalledSlots(ctx, view)) if (slot !== ctx.slot) exclude.add(slot);
       await cancelSweep(ctx, sid);
-      const { pid, link } = await createPaymentRequest(ctx, { deposit, recipient: summary.recipient, amountMicro: summary.amountMicro, feeMicro: summary.feeMicro });
+      const { pid, link } = await createPaymentRequest(ctx, { deposit, recipient: summary.recipient, amountMicro: summary.amountMicro, feeMicro: summary.feeMicro, exclude: [...exclude] });
       void link;
-      toast({ tone: "success", title: "Payment started again", message: "Approve it again to get it moving." });
+      toast({ tone: "success", title: "Payment started again", message: exclude.size ? `${exclude.size} member${exclude.size === 1 ? "" : "s"} who did not respond will be left out. Approve it again to get it moving.` : "Approve it again to get it moving." });
       onBack();
     } catch (e) {
       toast({ tone: "error", title: "Could not start it again", message: e instanceof Error ? e.message : String(e) });

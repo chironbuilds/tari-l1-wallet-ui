@@ -312,6 +312,89 @@ try {
     await flow.joinPayment(ctxOf(1), pid3); await flow.joinPayment(ctxOf(2), pid3);
     check('a cancelled request never gets a session', (await flow.ensureSession(ctxOf(1), pid3)) === false);
   }
+
+// --- griefing by one member: who may cancel, who comes first, rigged sessions, restart without a staller ---
+{
+  const g = await formGroup(2, 3);
+  const funder = new wasm.WasmWallet('esmeralda');
+  const mk = async (value) => {
+    const d = JSON.parse(funder.createVaultInput(g.setup.record, BigInt(value)));
+    return flow.postDeposit(g.members[0].relay, g.members[0].token, { outputJson: d.outputJson, inputMaskHex: d.inputMaskHex, valueMicro: String(value), fundedAt: Date.now() });
+  };
+  const dep = await mk(5_000_000);
+  const byIndex = (i) => g.members.find((x) => x.myIndex === i);
+  const cache = new Map();
+  const ctxOf = (i) => { if (!cache.has(i)) cache.set(i, ctxFor(g, byIndex(i), 2, 3)); return cache.get(i); };
+  const rcp = new wasm.WasmWallet('esmeralda').getAddress().toBase58();
+  const ask = (by, extra = {}) => flow.createPaymentRequest(ctxOf(by), { deposit: dep, recipient: rcp, amountMicro: 1_000_000n, feeMicro: 1000n, ...extra });
+  const tick = () => new Promise((r) => setTimeout(r, 8));
+
+  // 1. only the requester or a signer of that payment can cancel
+  {
+    const { pid } = await ask(0);
+    await flow.joinPayment(ctxOf(0), pid); await tick(); await flow.joinPayment(ctxOf(1), pid);
+    await flow.ensureSession(ctxOf(0), pid);
+    await expectThrow('a member who is neither requester nor signer cannot cancel', () => flow.cancelSweep(ctxOf(2), pid));
+    // writing the record by hand under its own slot does not count either: the relay accepts it, the clients do not
+    await ctxOf(2).relay.put(`sweep/${pid}/slot${ctxOf(2).slot}/cancel`, ctxOf(2).token, { at: Date.now() });
+    const still = await flow.readPayment(ctxOf(0), pid);
+    check('a cancel record from an outsider is ignored by every client', still.phase !== 'cancelled', still.phase);
+    await expectThrow('a bare cancel key is refused by the relay', () => ctxOf(1).relay.put(`sweep/${pid}/cancel`, ctxOf(1).token, { at: 1 }));
+    await flow.cancelSweep(ctxOf(1), pid);
+    check('a signer can cancel', (await flow.readPayment(ctxOf(0), pid)).phase === 'cancelled');
+  }
+
+  // 2. a forged join time does not buy a place in the group
+  {
+    const { pid } = await ask(0);
+    await flow.joinPayment(ctxOf(0), pid); await tick(); await flow.joinPayment(ctxOf(1), pid); await tick();
+    await ctxOf(2).relay.put(`pay/${pid}/join/slot${ctxOf(2).slot}`, ctxOf(2).token, { at: 0 });
+    const r = await flow.readRequest(ctxOf(0), pid);
+    check('joins are ordered by the relay clock, not the joiner\'s', r.joins.map((j) => j.index).join() === '0,1,2', r.joins.map((j) => j.index).join());
+    await flow.ensureSession(ctxOf(0), pid);
+    check('the forger is not in the signing group', JSON.stringify((await flow.readSweep(ctxOf(0), pid)).terms.quorum) === '[0,1]');
+  }
+
+  // 3. a member who writes the session with a quorum of their own choosing is ignored
+  {
+    const { pid } = await ask(0);
+    await flow.joinPayment(ctxOf(0), pid); await tick(); await flow.joinPayment(ctxOf(1), pid);
+    const other = await flow.createSweep(ctxOf(2), { deposit: dep, recipient: rcp, amountMicro: 1_000_000n, feeMicro: 1000n, quorum: [1, 2] });
+    const rigged = await ctxOf(2).relay.get(`sweep/${other.sid}/meta`);
+    await ctxOf(2).relay.put(`sweep/${pid}/meta`, ctxOf(2).token, { ...rigged, sid: pid });
+    check('a session whose quorum is not the first joiners is not accepted', (await flow.readSweep(ctxOf(0), pid)) === null);
+    const r = await flow.readRequest(ctxOf(0), pid);
+    check('and the request shows as unusable so the requester starts again', r.cancelled === true);
+  }
+
+  // 4. a member who joins and then goes quiet: the requester restarts without them and the payment completes
+  {
+    const { pid } = await ask(0);
+    await flow.joinPayment(ctxOf(2), pid); await tick(); await flow.joinPayment(ctxOf(1), pid);
+    await flow.ensureSession(ctxOf(0), pid);
+    await flow.advanceSweep(ctxOf(1), pid, { join: true });
+    let view = await flow.readSweep(ctxOf(0), pid);
+    const stalled = flow.stalledSlots(ctxOf(0), view);
+    check('the member who never committed is identified as the one holding it up', stalled.length === 1 && stalled[0] === ctxOf(2).slot, JSON.stringify(stalled));
+    await flow.cancelSweep(ctxOf(0), pid); // the requester is not in the group but may cancel
+    check('the requester can cancel a stalled payment', (await flow.readPayment(ctxOf(0), pid)).phase === 'cancelled');
+    await expectThrow('cannot exclude so many members that nobody could finish', () => ask(0, { exclude: [ctxOf(1).slot, ctxOf(2).slot] }));
+    await expectThrow('cannot exclude yourself', () => ask(0, { exclude: [ctxOf(0).slot] }));
+    const next = await ask(0, { exclude: stalled });
+    await expectThrow('an excluded member cannot join the new attempt', () => flow.joinPayment(ctxOf(2), next.pid));
+    await ctxOf(2).relay.put(`pay/${next.pid}/join/slot${ctxOf(2).slot}`, ctxOf(2).token, { at: Date.now() }); // writing it by hand does not help
+    await flow.joinPayment(ctxOf(0), next.pid); await tick(); await flow.joinPayment(ctxOf(1), next.pid);
+    const rq = await flow.readRequest(ctxOf(0), next.pid);
+    check('excluded members\' joins are ignored', rq.joins.every((j) => j.slot !== ctxOf(2).slot));
+    await flow.ensureSession(ctxOf(0), next.pid);
+    let v;
+    for (let r = 0; r < 40; r++) {
+      for (const i of [0, 1]) v = await flow.advanceSweep(ctxOf(i), next.pid, { join: true, approve: true, assemble: true, publish: i === 0 });
+      if (v.phase === 'published') break;
+    }
+    check('the payment completes without the member who stalled', v.phase === 'published', v.phase);
+  }
+}
 } finally {
   server.close();
   fs.rmSync(dataDir, { recursive: true, force: true });

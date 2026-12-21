@@ -24,6 +24,7 @@
 //   key  r/<sid>/auth      any member token (publishes the sha256 of that sweep's receipt token)
 //   key  r/<sid>/...       the receipt token whose hash is stored at r/<sid>/auth
 //   key  .../slot<i>/...   the token of member slot i (a member can only speak for itself)
+//   key  sweep|pay/<id>/cancel   refused: cancel is written as sweep/<id>/slot<i>/cancel
 //   any other key          any member token
 import crypto from "node:crypto";
 import fs from "node:fs";
@@ -33,6 +34,8 @@ import { fileURLToPath, URL } from "node:url";
 
 const KEY_RE = /^[a-z0-9][a-z0-9._/-]{0,95}$/;
 const HEX64 = /^[0-9a-f]{64}$/;
+// Cancel records must carry the writer's slot (sweep/<id>/slot<i>/cancel) so authorship is enforced.
+const BARE_CANCEL = /^(?:sweep|pay)\/[0-9a-f]{8,64}\/cancel$/;
 const SLOT_SEGMENT = /(?:^|\/)slot(\d{1,2})(?:\/|$)/;
 
 export const LIMITS = {
@@ -125,6 +128,7 @@ export function createRelay({ dataDir, now = () => Date.now(), verifyMember } = 
   }
 
   function authorize(vault, key, token) {
+    if (BARE_CANCEL.test(key)) return false;
     const receipt = /^r\/([0-9a-f]{8,64})\/(.+)$/.exec(key);
     if (receipt && receipt[2] !== "auth") {
       const stored = vault.items[`r/${receipt[1]}/auth`];
@@ -256,9 +260,12 @@ export function createRelay({ dataDir, now = () => Date.now(), verifyMember } = 
       const prefix = u.searchParams.get("prefix") ?? "";
       if (prefix.length > 96 || !/^[a-z0-9._/-]*$/.test(prefix)) return [400, { error: "invalid prefix" }];
       return read(vid, client, (v) => {
+        // `times` is the relay's own arrival time per item. Clients use it, not a writer-supplied
+        // timestamp, to order events such as who joined a payment first.
         const items = {};
-        for (const [k, item] of Object.entries(v.items)) if (k.startsWith(prefix)) items[k] = item.value;
-        return [200, { items }];
+        const times = {};
+        for (const [k, item] of Object.entries(v.items)) if (k.startsWith(prefix)) { items[k] = item.value; times[k] = item.at; }
+        return [200, { items, times }];
       });
     }
     return [404, { error: "not found" }];

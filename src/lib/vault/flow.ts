@@ -335,6 +335,23 @@ export async function listSweepIds(relay: VaultRelay): Promise<string[]> {
   return [...ids];
 }
 
+/** Slots whose cancel record counts: the member who asked for the payment and the members signing it. */
+function cancelAuthority(ctx: VaultCtx, requesterSlot: number, quorum: number[] | null): Set<number> {
+  const allowed = new Set<number>([requesterSlot]);
+  for (const index of quorum ?? []) {
+    const member = ctx.setup.members[index];
+    if (member) allowed.add(member.slot);
+  }
+  return allowed;
+}
+
+function cancelledBy(items: Record<string, unknown>, sid: string, allowed: Set<number>): boolean {
+  for (const slot of allowed) if (items[`sweep/${sid}/slot${slot}/cancel`]) return true;
+  return false;
+}
+
+const sameList = (a: number[], b: number[]) => a.length === b.length && a.every((x, i) => x === b[i]);
+
 export async function readSweep(ctx: VaultCtx, sid: string): Promise<SweepView | null> {
   const items = await ctx.relay.items(`sweep/${sid}/`);
   const meta = items[`sweep/${sid}/meta`] as SweepMeta | undefined;
@@ -342,6 +359,15 @@ export async function readSweep(ctx: VaultCtx, sid: string): Promise<SweepView |
   const terms = parseTerms(meta.session);
   const slots = terms.quorum.map((index) => ctx.setup.members[index]?.slot);
   if (slots.some((s) => s === undefined)) return null;
+  // A session that belongs to a payment request is only valid if its quorum is exactly the first m
+  // members to join, by the relay's clock, and it spends the deposit the request named. Any member
+  // can write the session item, so this is what stops one from choosing the quorum.
+  const request = await loadRequest(ctx, sid);
+  if (request) {
+    const expected = expectedQuorum(request.joins, ctx.m);
+    if (!expected || !sameList(terms.quorum, expected) || meta.depositId !== request.terms.depositId) return null;
+  }
+  const requesterSlot = request ? request.terms.createdBy : meta.createdBy;
   const at = (leaf: string) => slots.map((slot) => text(items[`sweep/${sid}/slot${slot}/${leaf}`]));
   const commits = at("commit");
   const reveals = at("reveal");
@@ -374,7 +400,7 @@ export async function readSweep(ctx: VaultCtx, sid: string): Promise<SweepView |
 
   // A cancel record only counts while nothing irrevocable exists: once the fully signed transaction
   // has been assembled it could still be broadcast by anyone holding it, so it is not shown as cancelled.
-  if (items[`sweep/${sid}/cancel`] && !finalTx && !published?.accepted) phase = "cancelled";
+  if (cancelledBy(items, sid, cancelAuthority(ctx, requesterSlot, terms.quorum)) && !finalTx && !published?.accepted) phase = "cancelled";
 
   const myPosition = terms.quorum.indexOf(ctx.myIndex);
   const pos = myPosition >= 0 ? myPosition : null;
@@ -475,7 +501,12 @@ export async function cancelSweep(ctx: VaultCtx, sid: string): Promise<void> {
   const view = await readSweep(ctx, sid);
   if (!view && !(await readRequest(ctx, sid))) throw new Error("this payment does not exist in this vault");
   if (view && (view.finalTx || view.phase === "published")) throw new Error("this payment is already fully signed and cannot be cancelled");
-  await ctx.relay.put(`sweep/${sid}/cancel`, ctx.token, { by: ctx.slot, at: Date.now() });
+  const request = await loadRequest(ctx, sid);
+  const requesterSlot = request ? request.terms.createdBy : view?.meta.createdBy;
+  if (requesterSlot === undefined || !cancelAuthority(ctx, requesterSlot, view ? view.terms.quorum : null).has(ctx.slot)) {
+    throw new Error("only the member who asked for this payment, or a member signing it, can cancel it");
+  }
+  await ctx.relay.put(`sweep/${sid}/slot${ctx.slot}/cancel`, ctx.token, { at: Date.now() });
   if (ctx.activeSid === sid) {
     ctx.activeSid = undefined;
     ctx.signer.bind(ctx.setup.record!, ctx.myIndex); // drops any in-flight round state and its nonces
@@ -613,6 +644,8 @@ export interface PaymentTerms {
   receiptKey: string;
   /** Only set when the requester wants the recipient wallet to confirm first (off by default). */
   requireReceipt?: boolean;
+  /** Slots that may not join this payment (members who stalled an earlier attempt). */
+  exclude?: number[];
   createdBy: number;
   createdAt: number;
 }
@@ -629,8 +662,12 @@ export interface RequestView {
 
 export async function createPaymentRequest(
   ctx: VaultCtx,
-  p: { deposit: Deposit; recipient: string; amountMicro: bigint; feeMicro: bigint; requireReceipt?: boolean },
+  p: { deposit: Deposit; recipient: string; amountMicro: bigint; feeMicro: bigint; requireReceipt?: boolean; exclude?: number[] },
 ): Promise<{ pid: string; link: RecipientLink }> {
+  const exclude = [...new Set(p.exclude ?? [])].sort((a, b) => a - b);
+  if (exclude.some((x) => !Number.isInteger(x) || x < 0 || x >= ctx.n)) throw new Error("invalid member to exclude");
+  if (exclude.includes(ctx.slot)) throw new Error("you cannot exclude yourself");
+  if (ctx.n - exclude.length < ctx.m) throw new Error("too many members excluded: the payment could never reach the number of approvals it needs");
   const deposit = BigInt(p.deposit.valueMicro);
   if (p.amountMicro <= 0n || p.feeMicro <= 0n || p.amountMicro + p.feeMicro > deposit) {
     throw new Error("the payment and fee are larger than the deposit");
@@ -646,6 +683,7 @@ export async function createPaymentRequest(
     feeMicro: p.feeMicro.toString(),
     receiptKey,
     ...(p.requireReceipt ? { requireReceipt: true } : {}),
+    ...(exclude.length ? { exclude } : {}),
     createdBy: ctx.slot,
     createdAt: Date.now(),
   };
@@ -654,33 +692,66 @@ export async function createPaymentRequest(
   return { pid, link: { vid: ctx.vid, sid: pid, receiptToken, receiptKey } };
 }
 
-export async function readRequest(ctx: VaultCtx, pid: string): Promise<RequestView | null> {
-  const items = await ctx.relay.items(`pay/${pid}/`);
+/** The request's terms and its eligible joiners in the relay's arrival order (earliest first). */
+async function loadRequest(ctx: VaultCtx, pid: string): Promise<{ terms: PaymentTerms; joins: RequestView["joins"] } | null> {
+  const { items, times } = await ctx.relay.itemsTimed(`pay/${pid}/`);
   const terms = items[`pay/${pid}/terms`] as PaymentTerms | undefined;
   if (!terms || terms.pid !== pid) return null;
+  const excluded = new Set(terms.exclude ?? []);
   const joins: RequestView["joins"] = [];
-  for (const [key, value] of Object.entries(items)) {
+  for (const key of Object.keys(items)) {
     const match = /^pay\/[0-9a-f]{16}\/join\/slot(\d+)$/.exec(key);
     if (!match) continue;
     const slot = Number(match[1]);
+    if (excluded.has(slot)) continue;
     const index = ctx.setup.members.findIndex((m) => m.slot === slot);
     if (index < 0) continue;
-    joins.push({ index, slot, at: Number((value as { at?: number })?.at ?? 0) });
+    // The joiner's own timestamp is ignored: a member could write 0 to always come first.
+    joins.push({ index, slot, at: Number(times[key] ?? Number.MAX_SAFE_INTEGER) });
   }
   joins.sort((a, b) => a.at - b.at || a.slot - b.slot);
+  return { terms, joins };
+}
+
+/** Policy indexes of the first m joiners, ascending, or null while fewer than m have joined. */
+function expectedQuorum(joins: RequestView["joins"], m: number): number[] | null {
+  return joins.length < m ? null : joins.slice(0, m).map((j) => j.index).sort((a, b) => a - b);
+}
+
+export async function readRequest(ctx: VaultCtx, pid: string): Promise<RequestView | null> {
+  const request = await loadRequest(ctx, pid);
+  if (!request) return null;
+  const { terms, joins } = request;
   const swept = await ctx.relay.items(`sweep/${pid}/`);
+  const session = swept[`sweep/${pid}/meta`] as SweepMeta | undefined;
+  let quorum: number[] | null = null;
+  let sessionInvalid = false;
+  if (session) {
+    try {
+      quorum = parseTerms(session.session).quorum;
+      const expected = expectedQuorum(joins, ctx.m);
+      sessionInvalid = !expected || !sameList(quorum, expected) || session.depositId !== terms.depositId;
+    } catch {
+      sessionInvalid = true;
+    }
+  }
   return {
     pid,
     terms,
     joins,
-    cancelled: !!swept[`sweep/${pid}/cancel`],
-    hasSession: !!swept[`sweep/${pid}/meta`],
+    // A session with the wrong quorum can never be finished, so it is treated as cancelled and the
+    // requester starts again.
+    cancelled: sessionInvalid || cancelledBy(swept, pid, cancelAuthority(ctx, terms.createdBy, sessionInvalid ? null : quorum)),
+    hasSession: !!session,
     iJoined: joins.some((j) => j.slot === ctx.slot),
   };
 }
 
 /** The member agrees to take part in signing this payment. This is not approval of the terms. */
 export async function joinPayment(ctx: VaultCtx, pid: string): Promise<void> {
+  const request = await loadRequest(ctx, pid);
+  if (!request) throw new Error("this payment does not exist in this vault");
+  if ((request.terms.exclude ?? []).includes(ctx.slot)) throw new Error("you were left out of this payment because an earlier attempt did not finish");
   await ctx.relay.put(`pay/${pid}/join/slot${ctx.slot}`, ctx.token, { at: Date.now() });
 }
 
@@ -694,10 +765,8 @@ export async function ensureSession(ctx: VaultCtx, pid: string): Promise<boolean
   if (!req || req.cancelled || req.hasSession || req.joins.length < ctx.m) return false;
   const deposit = await resolveDeposit(ctx, req.terms.depositId);
   if (!deposit) throw new Error("the deposit for this payment is missing");
-  const quorum = req.joins
-    .slice(0, ctx.m)
-    .map((j) => j.index)
-    .sort((a, b) => a - b);
+  const quorum = expectedQuorum(req.joins, ctx.m);
+  if (!quorum) return false;
   const meta = buildSession(
     ctx,
     {
@@ -805,3 +874,25 @@ export async function confirmPayment(
 
 // Re-exports used by the UI.
 export { asString };
+
+/**
+ * Slots of quorum members that have not done the step an unfinished payment is waiting on. A
+ * requester restarts the payment without them (`createPaymentRequest` with `exclude`).
+ */
+export function stalledSlots(ctx: VaultCtx, view: SweepView): number[] {
+  const waitingOn: Record<string, (string | null)[] | undefined> = {
+    collecting: view.commits,
+    revealing: view.reveals,
+    awaiting_receipt: undefined,
+    review: view.gates,
+    signing: view.partials,
+  };
+  const column = waitingOn[view.phase];
+  if (!column) return [];
+  const out: number[] = [];
+  column.forEach((value, position) => {
+    const member = ctx.setup.members[view.terms.quorum[position]];
+    if (value === null && member) out.push(member.slot);
+  });
+  return out;
+}

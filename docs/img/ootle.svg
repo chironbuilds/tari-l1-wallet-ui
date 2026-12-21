@@ -1,0 +1,28 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1050 392" width="1050" role="img" aria-label="Alternate design: an Ootle contract replaces the relay" font-family="system-ui,-apple-system,Segoe UI,Roboto,sans-serif">
+<title>Alternate design: an Ootle contract replaces the relay</title>
+<defs>
+<marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#17171c"/></marker>
+<marker id="g" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#8a8a99"/></marker>
+</defs>
+<rect width="1050" height="392" rx="12" fill="#ffffff" stroke="#e3e3ea"/>
+<rect x="20" y="30" width="250" height="108" rx="9" fill="#fff" stroke="#8a8a99" />
+<text x="32" y="52" font-size="13" font-weight="700" fill="#17171c" text-anchor="start">Member wallets</text>
+<text x="32" y="72" font-size="12" font-weight="400" fill="#5d5d6b" text-anchor="start">hold keys, derive secrets</text>
+<text x="32" y="89" font-size="12" font-weight="400" fill="#5d5d6b" text-anchor="start">verify every message themselves</text>
+<text x="32" y="106" font-size="12" font-weight="400" fill="#5d5d6b" text-anchor="start">build and check the transaction</text><rect x="330" y="30" width="400" height="190" rx="9" fill="#efe9ff" stroke="#6d3ff5" />
+<text x="342" y="52" font-size="13" font-weight="700" fill="#17171c" text-anchor="start">Ootle contract: the signature board</text>
+<text x="342" y="72" font-size="12" font-weight="400" fill="#5d5d6b" text-anchor="start">holds the sealed items of the round, in block order</text>
+<text x="342" y="89" font-size="12" font-weight="400" fill="#5d5d6b" text-anchor="start">lets slot i write only with member i's signature</text>
+<text x="342" y="106" font-size="12" font-weight="400" fill="#5d5d6b" text-anchor="start">computes the quorum from the joins; enforces cancel</text>
+<text x="342" y="123" font-size="12" font-weight="400" fill="#5d5d6b" text-anchor="start">checks reveals against commitments; barriers between steps</text>
+<text x="342" y="140" font-size="12" font-weight="400" fill="#5d5d6b" text-anchor="start">checks each partial and adds them up (public values)</text>
+<text x="342" y="157" font-size="12" font-weight="400" fill="#5d5d6b" text-anchor="start">stores no secret and no XTM</text><rect x="790" y="30" width="240" height="108" rx="9" fill="#e3f5ec" stroke="#7cc7a0" />
+<text x="802" y="52" font-size="13" font-weight="700" fill="#17171c" text-anchor="start">L1 base node</text>
+<text x="802" y="72" font-size="12" font-weight="400" fill="#5d5d6b" text-anchor="start">the vault UTXO and its script</text>
+<text x="802" y="89" font-size="12" font-weight="400" fill="#5d5d6b" text-anchor="start">validates the final transaction</text>
+<text x="802" y="106" font-size="12" font-weight="400" fill="#5d5d6b" text-anchor="start">the only thing that moves XTM</text><line x1="270" y1="84" x2="330" y2="84" stroke="#17171c" stroke-width="1.6"  marker-end="url(#a)" marker-start="url(#a)"/>
+<path d="M145,138 V250 H910 V142" fill="none" stroke="#17171c" stroke-width="1.6" marker-end="url(#a)"/><text x="530" y="242" font-size="11.5" font-weight="400" fill="#5d5d6b" text-anchor="middle">the final transaction goes straight to L1, assembled and submitted by one member</text><rect x="330" y="276" width="400" height="96" rx="9" fill="#fff4d6" stroke="#d9b155" stroke-dasharray="5 4"/>
+<text x="342" y="298" font-size="13" font-weight="700" fill="#8a5a00" text-anchor="start">Not decentralised by this design</text>
+<text x="342" y="318" font-size="12" font-weight="400" fill="#5d5d6b" text-anchor="start">the indexer a wallet reads through (it can withhold, not forge)</text>
+<text x="342" y="335" font-size="12" font-weight="400" fill="#5d5d6b" text-anchor="start">whoever pays the fees, if members hold no Ootle TARI</text>
+</svg>

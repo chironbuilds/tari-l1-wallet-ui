@@ -44,7 +44,7 @@ ${label ? text(mx, my, label, { size: 11.5, color: C.mut, anchor: "middle" }) : 
 
 // ---------------------------------------------------------------------------------------------
 // Sequence diagrams
-function sequence({ title, actors, steps, width, gap = 36 }) {
+function sequence({ title, actors, steps, width, gap = 28 }) {
   const n = actors.length;
   const left = 70;
   const colW = (width - left * 2) / (n - 1 || 1);
@@ -52,22 +52,12 @@ function sequence({ title, actors, steps, width, gap = 36 }) {
   let y = 74;
   let body = "";
   const idx = (name) => actors.indexOf(name);
-  // measure height
-  let height = 74;
-  for (const s of steps) height += s.note ? 26 + (s.note.length - 1) * 15 + 14 : s.sep ? 34 : gap + ((s.text || []).length > 1 ? ((s.text.length - 1) * 14) : 0);
-  height += 40;
-  // lifelines
-  actors.forEach((a, i) => {
-    body += `<rect x="${x(i) - 62}" y="14" width="124" height="34" rx="8" fill="${C.accBg}" stroke="${C.acc}"/>`;
-    body += text(x(i), 36, a, { weight: 700, anchor: "middle", size: 12.5, color: C.ink });
-    body += `<line x1="${x(i)}" y1="48" x2="${x(i)}" y2="${height - 24}" stroke="#c9c9d6" stroke-dasharray="4 4"/>`;
-  });
   for (const s of steps) {
     if (s.sep) {
       body += `<line x1="26" y1="${y}" x2="${width - 26}" y2="${y}" stroke="#d6d6e0"/>`;
       body += `<rect x="${width / 2 - 130}" y="${y - 11}" width="260" height="22" rx="11" fill="#fff" stroke="#d6d6e0"/>`;
       body += text(width / 2, y + 4, s.sep, { size: 11.5, weight: 700, anchor: "middle", color: C.acc });
-      y += 34;
+      y += 30;
     } else if (s.note) {
       const a = idx(s.over[0]);
       const b = idx(s.over[s.over.length - 1]);
@@ -78,7 +68,7 @@ function sequence({ title, actors, steps, width, gap = 36 }) {
       const nh = 14 + s.note.length * 15;
       body += `<rect x="${nx}" y="${y}" width="${nw}" height="${nh}" rx="7" fill="${s.warn ? C.warnBg : C.okBg}" stroke="${s.warn ? "#d9b155" : "#7cc7a0"}"/>`;
       body += text(nx + nw / 2, y + 19, s.note, { size: 11.5, anchor: "middle", lh: 15, color: s.warn ? C.warn : C.ok });
-      y += nh + 12;
+      y += nh + 8;
     } else {
       const a = idx(s.from);
       const b = idx(s.to);
@@ -99,7 +89,16 @@ function sequence({ title, actors, steps, width, gap = 36 }) {
       y += gap + (self && lines.length > 1 ? (lines.length - 1) * 14 : 0);
     }
   }
-  return svg(width, height, text(width / 2, 0, "") + body, title);
+  // The last step leaves a full row gap behind it; end the diagram just below its content.
+  const lastWasNote = steps[steps.length - 1]?.note;
+  const height = Math.round(y - (lastWasNote ? 12 : gap) + 34);
+  let lines = "";
+  actors.forEach((a, i) => {
+    lines += `<rect x="${x(i) - 62}" y="14" width="124" height="34" rx="8" fill="${C.accBg}" stroke="${C.acc}"/>`;
+    lines += text(x(i), 36, a, { weight: 700, anchor: "middle", size: 12.5, color: C.ink });
+    lines += `<line x1="${x(i)}" y1="48" x2="${x(i)}" y2="${height - 14}" stroke="#c9c9d6" stroke-dasharray="4 4"/>`;
+  });
+  return svg(width, height, lines + body, title);
 }
 
 // 1. Setup / membership -----------------------------------------------------------------------
@@ -252,6 +251,57 @@ fs.writeFileSync(path.join(out, "payment.svg"), sequence({
   b += box(420, 214, 500, 86, "Stale (signer state lost)", ["a reload discards the secret nonces by design;", "the round cannot resume.  UI: \"Start this payment again\" =", "cancel + re-request with the same terms."], { fill: C.warnBg, stroke: "#d9b155" });
   b += text(20, 124, "gates are published before partials; no partial is released until all m gates are present", { size: 11.5, color: C.mut });
   fs.writeFileSync(path.join(out, "states.svg"), svg(940, 316, b, "Payment states"), "utf8");
+}
+
+// 7. How one spend is signed (2-of-3 shown) ------------------------------------------------------
+{
+  let b = "";
+  const ys = [20, 142, 264];
+  const names = ["member a", "member b", "member c (not signing)"];
+  names.forEach((n, i) => {
+    const idle = i === 2;
+    b += box(20, ys[i], 330, 108, n, idle ? ["holds k_c; contributes nothing to this spend", "its public key P_c is still in the script"] : ["key k_i  (public P_i = k_i*G), never leaves the wallet", "fresh secrets this round: nonce r_i, offset o_i", "publishes R_i = r_i*G and O_i = o_i*G (committed first)", "after the challenge e: s_i = r_i + e*k_i"], { fill: idle ? "#f4f4f8" : "#fff", dash: idle });
+  });
+  b += box(420, 20, 330, 134, "Add up (public values only)", [
+    "K_S = P_a + P_b          the quorum key",
+    "R   = R_a + R_b          the aggregate nonce",
+    "s   = s_a + s_b          the aggregate signature",
+    "O   = O_a + O_b          sender offset key",
+    "script_offset = (k_a - o_a) + (k_b - o_b)",
+  ], { fill: C.accBg, stroke: C.acc });
+  b += box(420, 176, 330, 162, "What the base node checks", [
+    "1. script: each gate signature is by a listed key,",
+    "   and the signers' keys add up to K_S",
+    "2. s*G = R + e*K_S     (the script signature)",
+    "3. script_offset*G = K_S - O     (the balance rule)",
+    "4. commitments balance, range proofs, kernel",
+    "If any member is missing, s is not a signature",
+    "under K_S and step 2 fails.",
+  ], { fill: C.okBg, stroke: "#7cc7a0" });
+  b += arrow(350, 74, 420, 74);
+  b += arrow(350, 196, 420, 120);
+  b += arrow(585, 154, 585, 176);
+  fs.writeFileSync(path.join(out, "multisig.svg"), svg(780, 392, b, "How one spend is signed"), "utf8");
+}
+
+// 8. Alternate design: an Ootle contract replaces the relay ----------------------------------------
+{
+  let b = "";
+  b += box(20, 30, 250, 108, "Member wallets", ["hold keys, derive secrets", "verify every message themselves", "build and check the transaction"], { fill: "#fff" });
+  b += box(330, 30, 400, 190, "Ootle contract: the signature board", [
+    "holds the sealed items of the round, in block order",
+    "lets slot i write only with member i's signature",
+    "computes the quorum from the joins; enforces cancel",
+    "checks reveals against commitments; barriers between steps",
+    "checks each partial and adds them up (public values)",
+    "stores no secret and no XTM",
+  ], { fill: C.accBg, stroke: C.acc });
+  b += box(790, 30, 240, 108, "L1 base node", ["the vault UTXO and its script", "validates the final transaction", "the only thing that moves XTM"], { fill: C.okBg, stroke: "#7cc7a0" });
+  b += arrow(270, 84, 330, 84, "", { both: true });
+  b += `<path d="M145,138 V250 H910 V142" fill="none" stroke="${C.ink}" stroke-width="1.6" marker-end="url(#a)"/>`;
+  b += text(530, 242, "the final transaction goes straight to L1, assembled and submitted by one member", { size: 11.5, color: C.mut, anchor: "middle" });
+  b += box(330, 276, 400, 96, "Not decentralised by this design", ["the indexer a wallet reads through (it can withhold, not forge)", "whoever pays the fees, if members hold no Ootle TARI"], { fill: C.warnBg, stroke: "#d9b155", tcolor: C.warn, dash: true });
+  fs.writeFileSync(path.join(out, "ootle.svg"), svg(1050, 392, b, "Alternate design: an Ootle contract replaces the relay"), "utf8");
 }
 
 console.log("wrote", fs.readdirSync(out).join(", "));

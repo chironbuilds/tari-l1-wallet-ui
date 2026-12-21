@@ -39,6 +39,12 @@ li{margin:.25em 0}
 ${body}
 </main></body></html>`;
 fs.mkdirSync(path.join(root, "public/vault/img"), { recursive: true });
-fs.writeFileSync(path.join(root, "public/vault/index.html"), html);
+// Diagrams are cached hard by the CDN, so each is requested by a hash of its content.
+import crypto from "node:crypto";
+const versioned = html.replace(/(src="img\/([a-z-]+\.svg))"/g, (_, whole, name) => {
+  const v = crypto.createHash("sha256").update(fs.readFileSync(path.join(root, "docs/img", name))).digest("hex").slice(0, 10);
+  return `${whole}?v=${v}"`;
+});
+fs.writeFileSync(path.join(root, "public/vault/index.html"), versioned);
 for (const f of fs.readdirSync(path.join(root, "docs/img"))) fs.copyFileSync(path.join(root, "docs/img", f), path.join(root, "public/vault/img", f));
 console.log("rendered", html.length, "bytes");
