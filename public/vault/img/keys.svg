@@ -1,0 +1,36 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1100 316" width="1100" role="img" aria-label="Key hierarchy and derivations" font-family="system-ui,-apple-system,Segoe UI,Roboto,sans-serif">
+<title>Key hierarchy and derivations</title>
+<defs>
+<marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#17171c"/></marker>
+<marker id="g" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#8a8a99"/></marker>
+</defs>
+<rect width="1100" height="316" rx="12" fill="#ffffff" stroke="#e3e3ea"/>
+<rect x="20" y="20" width="250" height="92" rx="9" fill="#efe9ff" stroke="#6d3ff5" />
+<text x="32" y="42" font-size="13" font-weight="700" fill="#17171c" text-anchor="start">Wallet seed</text>
+<text x="32" y="62" font-size="12" font-weight="400" fill="#5d5d6b" text-anchor="start">-&gt; spend key s,  address A = s*G</text>
+<text x="32" y="79" font-size="12" font-weight="400" fill="#5d5d6b" text-anchor="start">the only long-lived secret</text>
+<text x="32" y="96" font-size="12" font-weight="400" fill="#5d5d6b" text-anchor="start">(everything below is re-derivable)</text><rect x="350" y="20" width="330" height="78" rx="9" fill="#fff" stroke="#8a8a99" />
+<text x="362" y="42" font-size="13" font-weight="700" fill="#17171c" text-anchor="start">k_vault  (per vault)</text>
+<text x="362" y="62" font-size="12" font-weight="400" fill="#5d5d6b" text-anchor="start">Blake2b-512("outruna-vault-signer-v1" | net | s | vid)</text>
+<text x="362" y="79" font-size="12" font-weight="400" fill="#5d5d6b" text-anchor="start">-&gt; from_uniform_bytes.  P = k_vault*G goes in the script</text><rect x="350" y="112" width="330" height="78" rx="9" fill="#fff" stroke="#8a8a99" />
+<text x="362" y="134" font-size="13" font-weight="700" fill="#17171c" text-anchor="start">relay token t  (per vault)</text>
+<text x="362" y="154" font-size="12" font-weight="400" fill="#5d5d6b" text-anchor="start">same construction, tag "...relay-token-v1"</text>
+<text x="362" y="171" font-size="12" font-weight="400" fill="#5d5d6b" text-anchor="start">relay stores only SHA-256(t)</text><rect x="350" y="204" width="330" height="92" rx="9" fill="#fff" stroke="#8a8a99" />
+<text x="362" y="226" font-size="13" font-weight="700" fill="#17171c" text-anchor="start">member signatures (per message)</text>
+<text x="362" y="246" font-size="12" font-weight="400" fill="#5d5d6b" text-anchor="start">spend-key Schnorr over</text>
+<text x="362" y="263" font-size="12" font-weight="400" fill="#5d5d6b" text-anchor="start">"outruna-vault-member-v1" | net | purpose | msg</text>
+<text x="362" y="280" font-size="12" font-weight="400" fill="#5d5d6b" text-anchor="start">purpose in {item, bind} (closed whitelist)</text><rect x="750" y="20" width="330" height="120" rx="9" fill="#fff" stroke="#8a8a99" />
+<text x="762" y="42" font-size="13" font-weight="700" fill="#17171c" text-anchor="start">sealing key K  (per vault, random)</text>
+<text x="762" y="62" font-size="12" font-weight="400" fill="#5d5d6b" text-anchor="start">made by the creator, AES-256-GCM</text>
+<text x="762" y="79" font-size="12" font-weight="400" fill="#5d5d6b" text-anchor="start">wrapped per member:</text>
+<text x="762" y="96" font-size="12" font-weight="400" fill="#5d5d6b" text-anchor="start">e random;  shared = Blake2b-256(tag|ctx|e*A_i)</text>
+<text x="762" y="113" font-size="12" font-weight="400" fill="#5d5d6b" text-anchor="start">member: shared = Blake2b-256(tag|ctx|s*E)</text><rect x="750" y="156" width="330" height="140" rx="9" fill="#fff4d6" stroke="#d9b155" />
+<text x="762" y="178" font-size="13" font-weight="700" fill="#17171c" text-anchor="start">what each secret is NEVER used for</text>
+<text x="762" y="198" font-size="12" font-weight="400" fill="#5d5d6b" text-anchor="start">s: never signs a vault round, never in the script</text>
+<text x="762" y="215" font-size="12" font-weight="400" fill="#5d5d6b" text-anchor="start">k_vault: never leaves the signer; no address link</text>
+<text x="762" y="232" font-size="12" font-weight="400" fill="#5d5d6b" text-anchor="start">t: only authorises writes; no cryptographic power</text>
+<text x="762" y="249" font-size="12" font-weight="400" fill="#5d5d6b" text-anchor="start">K: confidentiality of metadata only, not authority</text><line x1="270" y1="50" x2="350" y2="50" stroke="#17171c" stroke-width="1.6"  marker-end="url(#a)" />
+<text x="310" y="44" font-size="11.5" font-weight="400" fill="#5d5d6b" text-anchor="middle">derive</text><line x1="270" y1="72" x2="350" y2="150" stroke="#17171c" stroke-width="1.6"  marker-end="url(#a)" />
+<text x="310" y="109" font-size="11.5" font-weight="400" fill="#5d5d6b" text-anchor="middle">derive</text><line x1="270" y1="96" x2="350" y2="246" stroke="#17171c" stroke-width="1.6"  marker-end="url(#a)" />
+<text x="310" y="175" font-size="11.5" font-weight="400" fill="#5d5d6b" text-anchor="middle">sign</text>
+</svg>

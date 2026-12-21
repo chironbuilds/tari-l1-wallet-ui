@@ -1,0 +1,34 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1040 406" width="1040" role="img" aria-label="Anatomy of a vault sweep transaction" font-family="system-ui,-apple-system,Segoe UI,Roboto,sans-serif">
+<title>Anatomy of a vault sweep transaction</title>
+<defs>
+<marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#17171c"/></marker>
+<marker id="g" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#8a8a99"/></marker>
+</defs>
+<rect width="1040" height="406" rx="12" fill="#ffffff" stroke="#e3e3ea"/>
+<rect x="20" y="20" width="480" height="232" rx="9" fill="#fff" stroke="#8a8a99" />
+<text x="32" y="42" font-size="13" font-weight="700" fill="#17171c" text-anchor="start">INPUT: the vault UTXO (full output data attached)</text>
+<text x="32" y="62" font-size="12" font-weight="400" fill="#5d5d6b" text-anchor="start">script: CheckMultiSigVerifyAggregatePubKey(m, n, keys, policy id)</text>
+<text x="32" y="79" font-size="12" font-weight="400" fill="#5d5d6b" text-anchor="start">commitment C_in = v_in*H + r_in*G</text>
+<text x="32" y="96" font-size="12" font-weight="400" fill="#5d5d6b" text-anchor="start">   (r_in is shared with members in a sealed relay item)</text>
+<text x="32" y="113" font-size="12" font-weight="400" fill="#5d5d6b" text-anchor="start">input_data: the m gate signatures, CheckSig over policy id</text>
+<text x="32" y="130" font-size="12" font-weight="400" fill="#5d5d6b" text-anchor="start">   executing the script yields the quorum key K_S = P_a + P_b + ...</text>
+<text x="32" y="147" font-size="12" font-weight="400" fill="#5d5d6b" text-anchor="start">script_signature (ComAndPubSignature):</text>
+<text x="32" y="164" font-size="12" font-weight="400" fill="#5d5d6b" text-anchor="start">   key part: sum of the signers' partial Schnorr signatures</text>
+<text x="32" y="181" font-size="12" font-weight="400" fill="#5d5d6b" text-anchor="start">   commitment part: made by the assembler (knows v_in, r_in, nonces)</text>
+<text x="32" y="198" font-size="12" font-weight="400" fill="#5d5d6b" text-anchor="start">   challenge binds script, stack, K_S, C_in and the aggregate nonce</text><rect x="540" y="20" width="480" height="140" rx="9" fill="#fff" stroke="#8a8a99" />
+<text x="552" y="42" font-size="13" font-weight="700" fill="#17171c" text-anchor="start">OUTPUT 1: recipient (one-sided stealth)</text>
+<text x="552" y="62" font-size="12" font-weight="400" fill="#5d5d6b" text-anchor="start">script: PushPubkey(stealth key from recipient spend key + mask)</text>
+<text x="552" y="79" font-size="12" font-weight="400" fill="#5d5d6b" text-anchor="start">commitment C_out = amount*H + mask*G,  mask = KDF(dh)</text>
+<text x="552" y="96" font-size="12" font-weight="400" fill="#5d5d6b" text-anchor="start">dh = sum(o_i)*V   (V = recipient public view key)</text>
+<text x="552" y="113" font-size="12" font-weight="400" fill="#5d5d6b" text-anchor="start">encrypted_data opens to (amount, mask, payment id)</text>
+<text x="552" y="130" font-size="12" font-weight="400" fill="#5d5d6b" text-anchor="start">sender_offset_public_key = sum(o_i)*G</text>
+<text x="552" y="147" font-size="12" font-weight="400" fill="#5d5d6b" text-anchor="start">metadata_signature = sum of partials + assembler part</text><rect x="540" y="172" width="480" height="80" rx="9" fill="#fff" stroke="#8a8a99" stroke-dasharray="5 4"/>
+<text x="552" y="194" font-size="13" font-weight="700" fill="#17171c" text-anchor="start">OUTPUT 2 (optional): change to the vault</text>
+<text x="552" y="214" font-size="12" font-weight="400" fill="#5d5d6b" text-anchor="start">script: the same vault script; its mask is carried in the session</text>
+<text x="552" y="231" font-size="12" font-weight="400" fill="#5d5d6b" text-anchor="start">metadata signature made by the coordinator; signers verify it</text><rect x="20" y="268" width="1000" height="118" rx="9" fill="#e3f5ec" stroke="#7cc7a0" />
+<text x="32" y="290" font-size="13" font-weight="700" fill="#17171c" text-anchor="start">Balance and offset</text>
+<text x="32" y="310" font-size="12" font-weight="400" fill="#5d5d6b" text-anchor="start">v_in = amount + fee + change</text>
+<text x="32" y="327" font-size="12" font-weight="400" fill="#5d5d6b" text-anchor="start">fee &lt;= 1 XTM and fee &lt;= amount, checked by every signer</text>
+<text x="32" y="344" font-size="12" font-weight="400" fill="#5d5d6b" text-anchor="start">script_offset = sum_i (k_i - o_i) - o_change      (k_i: member key, o_i: that signer's sender-offset secret)</text>
+<text x="32" y="361" font-size="12" font-weight="400" fill="#5d5d6b" text-anchor="start">consensus checks script_offset*G = K_S - sum(sender_offset_public_key), like any other transaction</text>
+</svg>
