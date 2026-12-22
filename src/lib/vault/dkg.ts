@@ -42,6 +42,8 @@ export interface DkgParams {
   label: string;
   /** The vault's audit public key, for a vault that has one (derived from the sealing key). */
   auditPublicHex?: string;
+  /** Shares come from the members' seeds (WasmDkg.fromSeed), so a lost one can be rebuilt. */
+  seeded?: boolean;
 }
 
 const r1Key = (s: number) => `dkg/slot${s}/r1`;
@@ -82,9 +84,11 @@ type Signer = InstanceType<WasmModule["WasmVaultSigner"]>;
 
 /**
  * Advances this member's side of the key setup as far as the relay's state allows. Safe to call
- * repeatedly. `dkg` is this page's `WasmDkg`; its secrets exist only in memory, so a reload during
- * setup cannot be resumed and the vault must be created again. The member's share signer is placed in
- * `shareSigner.current` once the key is computed.
+ * repeatedly. `dkg` is this page's `WasmDkg`, restored from its saved state after a reload. For a vault
+ * whose shares come from the seed (`p.seeded`), a `WasmDkg.fromSeed` rebuilt on any device reproduces the
+ * same round 1 package, so this same function also rebuilds a lost share from what is on the board, and
+ * refuses unless the result is exactly the key this member vouched for before. The member's share signer
+ * is placed in `shareSigner.current` once the key is computed.
  */
 export async function stepDkg(
   p: DkgParams,
@@ -98,7 +102,10 @@ export async function stepDkg(
   const items = (await relay.items("dkg/")) as Record<string, any>;
 
   // Round 1: publish mine, wait for everyone's.
-  const interrupted = () => new DkgError("This key setup was interrupted (the page was reloaded) and cannot be resumed. Create the vault again.");
+  const interrupted = () =>
+    new DkgError(p.seeded
+      ? "Your part of this vault's key does not match this wallet's recovery phrase, so it cannot be rebuilt from it."
+      : "This key setup was interrupted (the page was reloaded) and cannot be resumed. Create the vault again.");
   if (!items[r1Key(slot)]) {
     const ok = await relay.put(r1Key(slot), p.token, { pkg: dkg.round1Package(), label: p.label.slice(0, 40) });
     if (!ok) throw interrupted();
@@ -119,17 +126,18 @@ export async function stepDkg(
     Object.entries(r1).filter(([s]) => Number(s) !== slot).map(([s, v]) => [String(Number(s) + 1), v]),
   );
   const firstOther = (slot + 1) % n;
+  // Round 2 runs once per WasmDkg (a restored one remembers its output). It must run even when my packages
+  // are already on the board (a share rebuilt from the seed), because finishing needs its secret.
+  let out: Record<string, string>;
+  try {
+    const made = dkg.round2Output();
+    out = JSON.parse(made || dkg.round2(JSON.stringify(othersR1)));
+    if (!made) await persist();
+  } catch (e) {
+    const text = String((e as Error).message ?? e);
+    throw new DkgError(text, blamed(text, n));
+  }
   if (!items[toKey(slot, firstOther)]) {
-    let out: Record<string, string>;
-    try {
-      // After a reload the packages may already have been made; round 2 itself must not run twice.
-      const made = dkg.round2Output();
-      out = JSON.parse(made || dkg.round2(JSON.stringify(othersR1)));
-      if (!made) await persist();
-    } catch (e) {
-      const text = String((e as Error).message ?? e);
-      throw new DkgError(text, blamed(text, n));
-    }
     for (const [idText, pkg] of Object.entries(out)) {
       const to = Number(idText) - 1;
       const wrapped = JSON.parse(wasm.vaultWrapSecret(p.addresses[to], wrapContext(p.vid, slot, to))) as { ephemeralPubHex: string; sharedHex: string };
@@ -163,6 +171,11 @@ export async function stepDkg(
     } catch (e) {
       const text = String((e as Error).message ?? e);
       throw new DkgError(text, blamed(text, n));
+    }
+    // A share rebuilt from the seed must give exactly the key this member already vouched for.
+    const earlier = items[doneKey(slot)] as DonePayload | undefined;
+    if (earlier && (earlier.groupKeyHex !== result.groupKeyHex || JSON.stringify(earlier.sharesHex) !== JSON.stringify(result.sharesHex))) {
+      throw new DkgError("The rebuilt key does not match the one this member confirmed. Do not use it.", [slot]);
     }
     shareSigner.current = wasm.WasmVaultSigner.fromSecretKeyHex(p.network, dkg.exportShare());
     if (!items[doneKey(slot)]) {

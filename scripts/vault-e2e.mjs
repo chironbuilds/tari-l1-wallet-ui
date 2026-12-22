@@ -14,7 +14,7 @@ LIMITS.writesPerMinute = 1e9; LIMITS.readsPerMinute = 1e9; LIMITS.createPerHour 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const out = fs.mkdtempSync(path.join(os.tmpdir(), "vault-e2e-"));
 await build({
-  entryPoints: { flow: path.join(here, "../src/lib/vault/flow.ts"), relay: path.join(here, "../src/lib/vault/relay.ts"), crypto: path.join(here, "../src/lib/vault/crypto.ts"), membership: path.join(here, "../src/lib/vault/membership.ts"), audit: path.join(here, "../src/lib/vault/audit.ts"), backup: path.join(here, "../src/lib/vault/backup.ts"), dkg: path.join(here, "../src/lib/vault/dkg.ts"), ootleBoard: path.join(here, "../src/lib/vault/ootleBoard.ts"), ootleChain: path.join(here, "../src/lib/vault/ootleChain.ts") },
+  entryPoints: { flow: path.join(here, "../src/lib/vault/flow.ts"), relay: path.join(here, "../src/lib/vault/relay.ts"), crypto: path.join(here, "../src/lib/vault/crypto.ts"), membership: path.join(here, "../src/lib/vault/membership.ts"), audit: path.join(here, "../src/lib/vault/audit.ts"), backup: path.join(here, "../src/lib/vault/backup.ts"), dkg: path.join(here, "../src/lib/vault/dkg.ts"), ootleBoard: path.join(here, "../src/lib/vault/ootleBoard.ts"), ootleChain: path.join(here, "../src/lib/vault/ootleChain.ts"), definition: path.join(here, "../src/lib/vault/definition.ts") },
   outdir: out, bundle: true, format: "esm", platform: "node", logLevel: "error", external: ["@chironbuilder/tari-l1-wasm", "@chironbuilder/ootle-sdk"],
 });
 const imp = (n) => import(pathToFileURL(path.join(out, `${n}.js`)).href);
@@ -26,6 +26,7 @@ const A = await imp("audit");
 const B = await imp("backup");
 const D = await imp("dkg");
 const OB = await imp("ootleBoard");
+const DEF = await imp("definition");
 
 // An in-memory stand-in for the VaultBoard contract (contracts/vault-board), with its rules: a binding needs the
 // member's L1 "bind" signature for this board, slot and generation; only bound keys write; a key that names a slot
@@ -172,7 +173,7 @@ async function formGroup(m, n, labels, audit = false) {
 }
 
 // A threshold vault: the key comes from the distributed key generation, nobody holds the group secret.
-async function formThresholdGroup(m, n, { tamper, audit = false, reload = false, board = null } = {}) {
+async function formThresholdGroup(m, n, { tamper, audit = false, reload = false, board = null, seeded = false } = {}) {
   const wallets = Array.from({ length: n }, () => new wasm.WasmWallet("esmeralda"));
   const addresses = wallets.map(addressOf);
   const verify = (a, p, msg, nonce, sig) => wasm.verifyVaultMember(a, p, msg, nonce, sig);
@@ -182,7 +183,7 @@ async function formThresholdGroup(m, n, { tamper, audit = false, reload = false,
   for (let slot = 0; slot < n; slot++) {
     if (board) {
       const writer = C.randomHex(32);
-      const relay = new OB.OotleVaultRelay(await board.handle(writer), ...boardCfg(board, vid, addresses, slot, wallets[slot], { m, n, network: "esmeralda", addresses, threshold: true, audit, claimed: [] }));
+      const relay = new OB.OotleVaultRelay(await board.handle(writer), ...boardCfg(board, vid, addresses, slot, wallets[slot], { m, n, network: "esmeralda", addresses, threshold: true, audit, seedShares: seeded, claimed: [] }));
       await relay.bindSlot((message) => M.sign(wallets[slot], "bind", message));
       members.push({ slot, wallet: wallets[slot], token: "", relay, shareSigner: { current: null } });
     } else {
@@ -194,9 +195,10 @@ async function formThresholdGroup(m, n, { tamper, audit = false, reload = false,
   await M.publishVaultKey(wasm, members[0].relay, members[0].token, addresses, vaultKey);
   for (const mem of members) mem.relay.setKey(await C.importSecretKey(await M.fetchVaultKey(mem.wallet, mem.relay, mem.slot)));
   const auditKeys = audit ? flow.deriveAudit(wasm, "esmeralda", vid, vaultKey) : undefined;
+  const definition = seeded ? await DEF.definitionHash({ vid, network: "esmeralda", m, n, addresses, audit, threshold: true, seedShares: true }) : null;
   for (const mem of members) {
-    mem.dkg = new wasm.WasmDkg("esmeralda", mem.slot + 1, n, m);
-    mem.params = { wasm, wallet: mem.wallet, relay: mem.relay, token: mem.token, vid, network: "esmeralda", m, n, slot: mem.slot, addresses, label: `member${mem.slot}`, auditPublicHex: auditKeys?.publicHex };
+    mem.dkg = seeded ? wasm.WasmDkg.fromSeed(mem.wallet, mem.slot + 1, n, m, definition) : new wasm.WasmDkg("esmeralda", mem.slot + 1, n, m);
+    mem.params = { wasm, wallet: mem.wallet, relay: mem.relay, token: mem.token, vid, network: "esmeralda", m, n, slot: mem.slot, addresses, label: `member${mem.slot}`, auditPublicHex: auditKeys?.publicHex, seeded };
   }
   let last = [];
   for (let round = 0; round < 12; round++) {
@@ -216,7 +218,7 @@ async function formThresholdGroup(m, n, { tamper, audit = false, reload = false,
     mem.setup = setup;
     mem.myIndex = flow.bindSigner(mem.signer, setup, auditKeys?.secretHex);
   }
-  return { vid, members, setup, vaultKey, addresses, wallets, audit: auditKeys };
+  return { vid, members, setup, vaultKey, addresses, wallets, audit: auditKeys, definition };
 }
 
 function ctxFor(group, mem, m, n) {
@@ -464,6 +466,68 @@ try {
       const fetched3 = { n: 0 };
       const wary = new OB.OotleVaultRelay(slow(board.handle("cc".repeat(32)), fetched3), cv, ck, { ...ccfg, cache });
       check("board: a cache longer than the board is ignored", (await wary.getRawItem("dkg/slot1/fake")) === null && fetched3.n === board.entries.length);
+    }
+
+    // Seed-recoverable shares on a board: a member who lost the browser and the backup file rebuilds the
+    // same share from the recovery phrase and the board alone, and it signs. Nothing else rebuilds it.
+    {
+      const board = fakeBoard();
+      const g = await formThresholdGroup(2, 3, { board, seeded: true, audit: true });
+      const lost = g.members[1];
+      const original = lost.signer.exportSecretKeyHex();
+      const phrase = wasm.WasmWallet.fromBackupHex(lost.wallet.getBackupHex(), "esmeralda"); // only the seed survives
+      const meta = { m: 2, n: 3, network: "esmeralda", addresses: g.addresses, threshold: true, audit: true, seedShares: true, claimed: [] };
+      const fresh = new OB.OotleVaultRelay(board.handle(C.randomHex(32)), ...boardCfg(board, g.vid, g.addresses, 1, phrase, meta));
+      await fresh.bindSlot((message) => M.sign(phrase, "bind", message)); // a new device binds a new Ootle key
+      fresh.setKey(await C.importSecretKey(await M.fetchVaultKey(phrase, fresh, 1)));
+      const writesBefore = board.entries.length;
+      const rebuild = async (dkg, params) => {
+        const holder = { current: null };
+        let pr;
+        for (let i = 0; i < 4 && (!pr || pr.stage !== "done"); i++) pr = await D.stepDkg(params, dkg, holder);
+        return { holder, pr };
+      };
+      const params = { ...lost.params, wallet: phrase, relay: fresh };
+      const { holder, pr } = await rebuild(wasm.WasmDkg.fromSeed(phrase, 2, 3, 2, g.definition), params);
+      check("seeded: the share is rebuilt from the recovery phrase and the board", holder.current && holder.current.exportSecretKeyHex() === original && pr.stage === "done", pr?.stage);
+      check("seeded: rebuilding writes nothing new to the board", board.entries.length === writesBefore, `${board.entries.length - writesBefore} new`);
+      // the rebuilt share binds to the vault and signs a payment with another member
+      const back = { ...lost, wallet: phrase, relay: fresh, signer: holder.current };
+      back.myIndex = flow.bindSigner(back.signer, g.setup, g.audit?.secretHex);
+      const funder = new wasm.WasmWallet("esmeralda");
+      const dj = JSON.parse(funder.createVaultInput(g.setup.record, 5_000_000n));
+      const dep = await flow.postDeposit(g.members[0].relay, "", { outputJson: dj.outputJson, inputMaskHex: dj.inputMaskHex, valueMicro: "5000000", fundedAt: Date.now() });
+      const ctx0 = ctxFor(g, g.members[0], 2, 3), ctx1 = { ...ctxFor(g, back, 2, 3), relay: fresh };
+      const rcpW = new wasm.WasmWallet("esmeralda");
+      const quorum = [g.members[0].myIndex, back.myIndex];
+      const { sid, link } = await flow.createSweep(ctx0, { deposit: dep, recipient: rcpW.getAddress().toBase58(), amountMicro: 2_000_000n, feeMicro: 1000n, quorum });
+      let v, conf = false;
+      for (let r = 0; r < 40; r++) {
+        for (const c of [ctx0, ctx1]) v = await flow.advanceSweep(c, sid, { join: true, approve: true, assemble: true, publish: c === ctx0 });
+        if (!conf) {
+          const { request } = await flow.readPaymentRequest(g.members[0].relay, link);
+          if (request) { await flow.confirmPayment(g.members[0].relay, link, request, (a1, b1, c1, d1) => rcpW.confirmVaultRecipient(a1, b1, c1, d1)); conf = true; }
+        }
+        if (v.phase === "published") break;
+      }
+      check("seeded: the rebuilt share signs a payment", v.phase === "published", v.phase);
+      // a different definition (what a fake vault reusing the id would have) cannot rebuild it
+      const otherDef = await DEF.definitionHash({ vid: g.vid, network: "esmeralda", m: 2, n: 3, addresses: [g.addresses[0], g.addresses[1], new wasm.WasmWallet("esmeralda").getAddress().toBase58()], audit: true, threshold: true, seedShares: true });
+      const wrong = new OB.OotleVaultRelay(board.handle(C.randomHex(32)), ...boardCfg(board, g.vid, g.addresses, 1, phrase, meta));
+      wrong.setKey(await C.importSecretKey(await M.fetchVaultKey(phrase, wrong, 1)));
+      let refusedWrong = "";
+      try { await rebuild(wasm.WasmDkg.fromSeed(phrase, 2, 3, 2, otherDef), { ...params, relay: wrong }); } catch (e) { refusedWrong = String(e.message ?? e); }
+      check("seeded: another definition does not rebuild the share", /recovery phrase/.test(refusedWrong), refusedWrong.slice(0, 70));
+      // a vault made with random shares cannot be rebuilt from the seed either
+      const board2 = fakeBoard();
+      const g2 = await formThresholdGroup(2, 3, { board: board2 });
+      const p2 = wasm.WasmWallet.fromBackupHex(g2.members[1].wallet.getBackupHex(), "esmeralda");
+      const def2 = await DEF.definitionHash({ vid: g2.vid, network: "esmeralda", m: 2, n: 3, addresses: g2.addresses, audit: false, threshold: true, seedShares: true });
+      const r2 = new OB.OotleVaultRelay(board2.handle(C.randomHex(32)), ...boardCfg(board2, g2.vid, g2.addresses, 1, p2, { m: 2, n: 3, network: "esmeralda", addresses: g2.addresses, threshold: true, claimed: [] }));
+      r2.setKey(await C.importSecretKey(await M.fetchVaultKey(p2, r2, 1)));
+      let refusedRandom = "";
+      try { await rebuild(wasm.WasmDkg.fromSeed(p2, 2, 3, 2, def2), { ...g2.members[1].params, wallet: p2, relay: r2, seeded: true }); } catch (e) { refusedRandom = String(e.message ?? e); }
+      check("seeded: a vault made with random shares is not rebuilt from the seed", /recovery phrase/.test(refusedRandom), refusedRandom.slice(0, 70));
     }
 
     // A reload at every step of key setup does not break the vault.

@@ -61,6 +61,13 @@ export class WasmDkg {
      */
     finish(round1_json: string, round2_json: string): string;
     /**
+     * A seed-recoverable member: the same wallet and the same vault definition always give the same
+     * contribution, so the share can be rebuilt later from the seed and the other members' packages (which
+     * are encrypted to this member's address). `definition_hex` is the 32-byte hash of the vault's whole
+     * definition, computed by the caller from the description every member checked; never the id alone.
+     */
+    static fromSeed(wallet: WasmWallet, identifier: number, n: number, m: number, definition_hex: string): WasmDkg;
+    /**
      * Restores a member's key generation from `exportState`.
      */
     static fromState(state: string): WasmDkg;

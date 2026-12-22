@@ -52,6 +52,8 @@ export interface VaultMeta {
   audit?: boolean;
   /** True for a threshold vault: its key comes from a distributed key generation (docs section 18). */
   threshold?: boolean;
+  /** Threshold vaults on an Ootle board only: each member's share can be rebuilt from their seed (docs 19.6). */
+  seedShares?: boolean;
   claimed: boolean[];
 }
 

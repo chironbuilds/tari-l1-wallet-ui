@@ -175,6 +175,28 @@ export class WasmDkg {
         }
     }
     /**
+     * A seed-recoverable member: the same wallet and the same vault definition always give the same
+     * contribution, so the share can be rebuilt later from the seed and the other members' packages (which
+     * are encrypted to this member's address). `definition_hex` is the 32-byte hash of the vault's whole
+     * definition, computed by the caller from the description every member checked; never the id alone.
+     * @param {WasmWallet} wallet
+     * @param {number} identifier
+     * @param {number} n
+     * @param {number} m
+     * @param {string} definition_hex
+     * @returns {WasmDkg}
+     */
+    static fromSeed(wallet, identifier, n, m, definition_hex) {
+        _assertClass(wallet, WasmWallet);
+        const ptr0 = passStringToWasm0(definition_hex, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ret = wasm.wasmdkg_fromSeed(wallet.__wbg_ptr, identifier, n, m, ptr0, len0);
+        if (ret[2]) {
+            throw takeFromExternrefTable0(ret[1]);
+        }
+        return WasmDkg.__wrap(ret[0]);
+    }
+    /**
      * Restores a member's key generation from `exportState`.
      * @param {string} state
      * @returns {WasmDkg}

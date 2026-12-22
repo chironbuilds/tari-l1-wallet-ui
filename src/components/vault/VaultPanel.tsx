@@ -31,6 +31,8 @@ function viewForLink(link: VaultLink | null | undefined): View | null {
   if (!link) return null;
   if (link.t === "invite") {
     const mine = loadVaults().find((v) => v.vid === link.vid);
+    // Same vault id on another board (or a board link for a relay vault): not this vault. Join refuses it.
+    if (mine && (link.board ?? null) !== (mine.backend === "ootle" ? mine.board ?? null : null)) return { k: "join", link };
     return mine ? { k: "open", vid: mine.vid } : { k: "join", link };
   }
   if (link.t === "sweep") return { k: "open", vid: link.vid, sid: link.sid };
@@ -195,6 +197,7 @@ function Create({ onDone, onBack }: { onDone: (vid: string) => void; onBack: () 
   const [busy, setBusy] = useState(false);
   const [step, setStep] = useState<string | null>(null);
   const [audit, setAudit] = useState(false);
+  const [seedShares, setSeedShares] = useState(false);
   const [kind, setKind] = useState<"multisig" | "threshold">("multisig");
   const [carrier, setCarrier] = useState<"relay" | "ootle">("relay");
   const boardTemplate = VAULT_BOARD_TEMPLATE[NETWORK_FOR_VAULTS] ?? "";
@@ -230,7 +233,7 @@ function Create({ onDone, onBack }: { onDone: (vid: string) => void; onBack: () 
         // (its keys are derived from it), so the vault can move to another board later without changing a key.
         if (!l2.identity) throw new Error("Open the Ootle (L2) side of your wallet first.");
         const indexer = indexerUrlFor(toOotleNetwork(NETWORK_FOR_VAULTS as NetworkName));
-        const meta = boardMetaText({ m, n, network: NETWORK_FOR_VAULTS, addresses, audit, threshold: kind === "threshold" });
+        const meta = boardMetaText({ m, n, network: NETWORK_FOR_VAULTS, addresses, audit, threshold: kind === "threshold", seedShares: kind === "threshold" && seedShares });
         vid = Array.from(crypto.getRandomValues(new Uint8Array(32)), (b) => b.toString(16).padStart(2, "0")).join("");
         const members = addresses.map((a) => spendKeyOf(wasm, a));
         if (members.some((k) => !k)) throw new Error("A member address is not valid.");
@@ -336,6 +339,19 @@ function Create({ onDone, onBack }: { onDone: (vid: string) => void; onBack: () 
           </span>
         </span>
       </label>
+      {kind === "threshold" && carrier === "ootle" && (
+        <label className="flex items-start gap-2.5 text-sm text-[var(--tari-text)]">
+          <input type="checkbox" className="mt-1" checked={seedShares} onChange={(e) => setSeedShares(e.target.checked)} />
+          <span>
+            Let members rebuild their share from their recovery phrase
+            <span className="block text-xs text-zinc-500">
+              Each member's share can then be recomputed from their recovery phrase and this vault's Ootle board, without the backup file.
+              The trade-off: a member's recovery phrase alone is then enough to get their share, as with a multisig vault. Off, the share
+              also needs this browser or the backup file. Either way one member's share cannot spend. It cannot be changed later.
+            </span>
+          </span>
+        </label>
+      )}
       <Field label="Your name in this vault" hint={`You are member 1, using this wallet (${myAddress ? short(myAddress) : "…"}).`}>
         <TextInput value={me} onChange={(e) => setMe(e.target.value)} placeholder="Alex" maxLength={40} />
       </Field>
@@ -390,7 +406,10 @@ function Join({ link, onDone, onBack }: { link: Extract<VaultLink, { t: "invite"
   }, [link.vid, link.board]);
 
   const slot = meta && wallet ? mySlot(wasm, wallet, meta) : -1;
-  const ok = !!meta && !!wallet && slot >= 0 && me.trim() && meta.network === NETWORK_FOR_VAULTS;
+  // A vault id this wallet already has, described differently: someone may have copied a real vault's id into
+  // a vault of their own. Never joined (the stored vault would be overwritten, and the two would be confused).
+  const clash = loadVaults().find((v) => v.vid === link.vid);
+  const ok = !clash && !!meta && !!wallet && slot >= 0 && me.trim() && meta.network === NETWORK_FOR_VAULTS;
 
   async function join() {
     if (!meta || !wallet) return;
@@ -415,6 +434,12 @@ function Join({ link, onDone, onBack }: { link: Extract<VaultLink, { t: "invite"
     <div className="space-y-4">
       <BackTitle onBack={onBack} title="Join a vault" />
       {problem && <Note tone="warn">{problem}</Note>}
+      {clash && (
+        <Note tone="danger">
+          You already have a vault with this id ("{clash.label}"), on {clash.backend === "ootle" ? "a different board" : "the relay"}. This link is
+          not for that vault and may be a copy made to look like it. It cannot be joined. Open your vault from the list instead.
+        </Note>
+      )}
       {meta && (
         <>
           <p className="text-sm text-zinc-500">

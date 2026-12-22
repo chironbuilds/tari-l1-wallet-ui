@@ -12,6 +12,7 @@ import { bindMessage, claimMySlot, fetchVaultKey, publishVaultKey, sign, spendKe
 import { DEFAULT_RELAY, VaultRelay, readVaultMeta, type VaultMeta } from "./relay";
 import { OotleVaultRelay } from "./ootleBoard";
 import { browserEntryCache } from "./boardCache";
+import { definitionHash } from "./definition";
 import { L1_NETWORK_BYTE, VAULT_BOARD_TEMPLATE, ootleBoardChain, readBoard } from "./ootleChain";
 import { indexerUrlFor, toOotleNetwork, type NetworkName, type OotleAccount } from "@chironbuilder/ootle-sdk";
 import { saveVault, type StoredVault } from "./storage";
@@ -116,11 +117,17 @@ export function parseBoardMeta(text: string, network: string): VaultMeta {
   const n = Number(v.n), m = Number(v.m);
   if (v.kind !== "outruna-vault-board-v1" || !Number.isInteger(n) || !Number.isInteger(m) || m < 2 || m > n || n > 12) throw new Error("This is not a vault board.");
   if (v.network !== network || !Array.isArray(v.addresses) || v.addresses.length !== n || new Set(v.addresses).size !== n) throw new Error("This vault board is not valid.");
-  return { m, n, network, addresses: v.addresses.map(String), audit: v.audit === true, threshold: v.threshold === true, claimed: [] };
+  if (v.seedShares !== undefined && typeof v.seedShares !== "boolean") throw new Error("This vault board is not valid.");
+  if (v.seedShares && v.threshold !== true) throw new Error("This vault board is not valid.");
+  return { m, n, network, addresses: v.addresses.map(String), audit: v.audit === true, threshold: v.threshold === true, seedShares: v.seedShares === true, claimed: [] };
 }
 
-export const boardMetaText = (p: { m: number; n: number; network: string; addresses: string[]; audit?: boolean; threshold?: boolean }) =>
-  JSON.stringify({ kind: "outruna-vault-board-v1", m: p.m, n: p.n, network: p.network, addresses: p.addresses, audit: !!p.audit, threshold: !!p.threshold });
+export const boardMetaText = (p: { m: number; n: number; network: string; addresses: string[]; audit?: boolean; threshold?: boolean; seedShares?: boolean }) =>
+  JSON.stringify({
+    kind: "outruna-vault-board-v1", m: p.m, n: p.n, network: p.network, addresses: p.addresses, audit: !!p.audit, threshold: !!p.threshold,
+    // Only written when on, so boards made before this option read exactly as they did.
+    ...(p.seedShares ? { seedShares: true } : {}),
+  });
 
 /** Everything needed to talk to a vault's board, checked. */
 export async function openBoard(stored: StoredVault, wallet: Wallet | null, ootle: { account: OotleAccount }) {
@@ -190,7 +197,7 @@ export async function refreshSetup(entry: Unlocked): Promise<Setup> {
     // As for a multisig vault, the audit key pair comes from the sealing key so every member computes the same one.
     if (meta.audit && !entry.audit && entry.sealingKey) entry.audit = deriveAudit(wasm, vault.network, vault.vid, entry.sealingKey);
     if (meta.audit && !entry.audit) throw new Error("the vault key has not reached this wallet yet");
-    return refreshThreshold(entry, meta.addresses);
+    return refreshThreshold(entry, meta);
   }
   // An audit vault's key pair comes from the sealing key, so every member computes the same one.
   if (meta.audit && !entry.audit && entry.sealingKey) entry.audit = deriveAudit(wasm, vault.network, vault.vid, entry.sealingKey);
@@ -236,10 +243,14 @@ export async function refreshSetup(entry: Unlocked): Promise<Setup> {
 }
 
 /** Key setup and binding for a threshold vault (docs section 18). */
-async function refreshThreshold(entry: Unlocked, addresses: string[]): Promise<Setup> {
+async function refreshThreshold(entry: Unlocked, meta: VaultMeta): Promise<Setup> {
+  const addresses = meta.addresses;
+  // Seed-derived shares only on a board: the derivation needs the board's checked description, and only a
+  // board keeps the other members' packages for good (the relay drops idle vaults).
+  const seeded = entry.vault.backend === "ootle" && meta.seedShares === true;
   const { vault } = entry;
   if (entry.failed) throw new Error(entry.failed.message);
-  const common = { wasm, vid: vault.vid, network: vault.network, m: vault.m, n: vault.n, addresses, auditPublicHex: entry.audit?.publicHex };
+  const common = { wasm, vid: vault.vid, network: vault.network, m: vault.m, n: vault.n, addresses, auditPublicHex: entry.audit?.publicHex, seeded };
   const haveShare = await loadShare(entry.wallet, vault.vid);
   const params = { ...common, relay: entry.relay, token: entry.token, slot: vault.slot };
   if (haveShare) {
@@ -257,6 +268,10 @@ async function refreshThreshold(entry: Unlocked, addresses: string[]): Promise<S
       let restored: InstanceType<typeof wasm.WasmDkg> | null = null;
       if (saved) {
         try { restored = wasm.WasmDkg.fromState(saved); } catch { restored = null; }
+      }
+      if (!restored && seeded) {
+        const def = await definitionHash({ vid: vault.vid, network: meta.network, m: meta.m, n: meta.n, addresses, audit: !!meta.audit, threshold: true, seedShares: true });
+        restored = wasm.WasmDkg.fromSeed(entry.wallet, vault.slot + 1, meta.n, meta.m, def);
       }
       entry.dkg = restored ?? new wasm.WasmDkg(vault.network, vault.slot + 1, vault.n, vault.m);
     }
