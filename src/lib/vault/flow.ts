@@ -943,7 +943,7 @@ export function stalledSlots(ctx: VaultCtx, view: SweepView): number[] {
   const waitingOn: Record<string, (string | null)[] | undefined> = {
     collecting: view.commits,
     revealing: view.reveals,
-    awaiting_receipt: undefined,
+    "awaiting-receipt": undefined,
     review: view.gates,
     signing: view.partials,
   };

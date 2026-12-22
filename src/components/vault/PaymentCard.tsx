@@ -118,6 +118,8 @@ export function PaymentCard({ ctx, vault, sid, onBack }: { ctx: VaultCtx; vault:
   /** Members whose signature failed to verify in the last attempt. */
   const [blamed, setBlamed] = useState<number[]>([]);
   const stalled = view && view.phase !== "cancelled" && view.phase !== "published" && Date.now() - view.meta.createdAt > 120_000 ? stalledSlots(ctx, view).filter((s) => s !== ctx.slot) : [];
+  // Who the current signing step waits for, at any time (the stalled warning above waits two minutes).
+  const waitingFor = view ? stalledSlots(ctx, view).filter((s) => s !== ctx.slot) : [];
   const nameOf = (slot: number) => ctx.setup.members.find((m) => m.slot === slot)?.label || `member ${slot + 1}`;
 
   async function redo() {
@@ -242,7 +244,8 @@ export function PaymentCard({ ctx, vault, sid, onBack }: { ctx: VaultCtx; vault:
             <Step done={!!view.receipt} active={view.phase === "awaiting-receipt"}>Recipient confirms their address</Step>
           </>
         )}
-        <Step done={view.gates.every(Boolean)} active={view.phase === "review"}>Approvals ({view.gates.filter(Boolean).length} of {signerCount})</Step>
+        {t.receiptWaived && <Step done={view.phase !== "collecting" && view.phase !== "revealing"} active={view.phase === "collecting" || view.phase === "revealing"}>Approvers' pages connected ({(view.phase === "collecting" ? view.commits : view.reveals).filter(Boolean).length} of {signerCount})</Step>}
+        <Step done={view.gates.every(Boolean)} active={view.phase === "review"}>{summary?.request ? "Each approver's wallet checks the payment" : "Approvals"} ({view.gates.filter(Boolean).length} of {signerCount})</Step>
         <Step done={view.partials.every(Boolean)} active={view.phase === "signing"}>Signing ({view.partials.filter(Boolean).length} of {signerCount})</Step>
         <Step done={!!view.finalTx} active={view.phase === "assembling"}>Transaction assembled</Step>
         <Step done={view.phase === "published"} active={view.phase === "ready"}>Sent to the network</Step>
@@ -277,7 +280,11 @@ export function PaymentCard({ ctx, vault, sid, onBack }: { ctx: VaultCtx; vault:
         </div>
       )}
       {isSigner && view.mine.committed && view.live && view.phase !== "published" && !view.mine.approved && view.phase !== "review" && (
-        <Note>Waiting for the other approvers. Keep this page open.</Note>
+        <Note>
+          {waitingFor.length > 0
+            ? `Your approval is in. Waiting for ${waitingFor.map(nameOf).join(" and ")} to open this payment in their wallet: signing happens live, so every approver's page must be open on it at the same time. Keep this page open.`
+            : "Your approval is in. Preparing the payment with the other approvers. Keep this page open."}
+        </Note>
       )}
 
       {view.phase === "review" && isSigner && view.live && !view.mine.approved && !summary?.request && (
