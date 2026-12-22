@@ -156,10 +156,11 @@ const addressOf = (w) => { const a = w.getAddress(); const t = a.toBase58(); a.f
   check("links: a relay vault's invite carries neither", (() => { const l = round({ vid }); return l && !l.board && !l.relay; })());
   const bad = (o) => LK.parseLink("https://x/#vault=" + Buffer.from(JSON.stringify({ t: "invite", vid, ...o })).toString("base64url"));
   check("links: a board and a relay place together, or malformed ones, are refused", bad({ board, relay }) === null && bad({ relay: "zz" }) === null && bad({ board: "component_x" }) === null);
-  check("links: an invite matches the stored vault only where it lives (or moved from)",
-    LK.inviteMatches({ backend: "ootle", board }, { board }) && !LK.inviteMatches({ backend: "ootle", board }, {}) &&
+  check("links: an invite matches the stored vault where it lives (or moved from), and a plain older link always does",
+    LK.inviteMatches({ backend: "ootle", board }, { board }) && LK.inviteMatches({ backend: "ootle", board }, {}) &&
+    !LK.inviteMatches({ backend: "ootle", board }, { board: "component_" + "11".repeat(32) }) && !LK.inviteMatches({ backend: "ootle", board }, { relay }) &&
     LK.inviteMatches({ relayId: relay, movedFrom: board }, { relay }) && LK.inviteMatches({ relayId: relay, movedFrom: board }, { board }) &&
-    !LK.inviteMatches({ relayId: relay }, { relay: "00".repeat(32) }) && LK.inviteMatches({}, {}) && !LK.inviteMatches({}, { board }));
+    !LK.inviteMatches({ relayId: relay }, { relay: "00".repeat(32) }) && LK.inviteMatches({}, {}) && !LK.inviteMatches({}, { board }) && !LK.inviteMatches({}, { relay }));
 }
 
 // Members are wallets. Nobody hands out a secret: tokens, signing keys and the sealing key all

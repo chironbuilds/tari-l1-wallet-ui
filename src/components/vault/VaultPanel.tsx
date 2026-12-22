@@ -438,7 +438,9 @@ function Join({ link, onDone, onBack }: { link: Extract<VaultLink, { t: "invite"
   const slot = meta && wallet ? mySlot(wasm, wallet, meta) : -1;
   // A vault id this wallet already has, described differently: someone may have copied a real vault's id into
   // a vault of their own. Never joined (the stored vault would be overwritten, and the two would be confused).
-  const clash = loadVaults().find((v) => v.vid === link.vid);
+  // Read once: a vault this wallet already had when the link was opened, not one a join attempt saves.
+  const [clash] = useState(() => loadVaults().find((v) => v.vid === link.vid && !inviteMatches(v, link)));
+  const [failed, setFailed] = useState<string | null>(null);
   const ok = !clash && !!meta && !!wallet && slot >= 0 && me.trim() && meta.network === NETWORK_FOR_VAULTS;
 
   async function join() {
@@ -452,11 +454,19 @@ function Join({ link, onDone, onBack }: { link: Extract<VaultLink, { t: "invite"
         slot, me: me.trim(), createdAt: Date.now(), ...(meta.threshold ? { threshold: true } : {}), ...(link.board ? { backend: "ootle" as const, board: link.board } : {}),
         ...(link.relay ? { relayId: link.relay } : {}),
       };
-      saveVault(stored);
+      // Saved only once the vault opens: a failed attempt must not leave a half-joined vault behind.
       await unlockVault(stored, wallet, l2.identity ? { account: l2.identity.account } : null);
+      saveVault(stored);
+      setFailed(null);
       onDone(link.vid);
     } catch (e) {
-      toast({ tone: "error", title: "Could not join", message: e instanceof Error ? e.message : String(e) });
+      const message = e instanceof Error ? e.message : String(e);
+      setFailed(
+        link.board
+          ? `${message} Joining a vault on Ootle writes to its board, which needs a little Ootle TARI in this wallet's Ootle account for the fee.`
+          : message,
+      );
+      toast({ tone: "error", title: "Could not join", message });
     } finally {
       setBusy(false);
     }
@@ -465,6 +475,7 @@ function Join({ link, onDone, onBack }: { link: Extract<VaultLink, { t: "invite"
     <div className="space-y-4">
       <BackTitle onBack={onBack} title="Join a vault" />
       {problem && <Note tone="warn">{problem}</Note>}
+      {failed && <Note tone="warn">Could not join: {failed}</Note>}
       {clash && (
         <Note tone="danger">
           You already have a vault with this id ("{clash.label}"), on {clash.backend === "ootle" ? "a different board" : "the relay"}. This link is
@@ -514,6 +525,7 @@ function Unlock({ vault, onBack, openSid, onMoved }: { vault: StoredVault; onBac
   const l2 = useOotleIdentity(onOotle);
   const [entry, setEntry] = useState<Unlocked | null>(() => getUnlocked(vault.vid) ?? null);
   const [error, setError] = useState<string | null>(null);
+  const [showMove, setShowMove] = useState(false);
 
   useEffect(() => {
     if (entry || !wallet) return;
@@ -536,7 +548,18 @@ function Unlock({ vault, onBack, openSid, onMoved }: { vault: StoredVault; onBac
     <div className="space-y-4">
       <BackTitle onBack={onBack} title={vault.label} />
       {error ? <Note tone="warn">{error}</Note> : <Note>{onOotle && !l2.identity ? "Opening your Ootle account…" : "Opening the vault with your wallet…"}</Note>}
-      {onOotle && (error || l2.error) && <MoveCard vault={vault} onMoved={() => { setError(null); onMoved(); }} />}
+      {onOotle && error && (
+        <Note>
+          Opening a vault on Ootle writes to its board the first time on each device, which needs a little Ootle TARI in this wallet's Ootle
+          account for the fee.
+        </Note>
+      )}
+      {onOotle && (error || l2.error) && !showMove && (
+        <button type="button" className="text-xs text-zinc-500 underline" onClick={() => setShowMove(true)}>
+          Ootle not working at all? Move this vault to the relay
+        </button>
+      )}
+      {onOotle && (error || l2.error) && showMove && <MoveCard vault={vault} onMoved={() => { setError(null); onMoved(); }} />}
     </div>
   );
 }

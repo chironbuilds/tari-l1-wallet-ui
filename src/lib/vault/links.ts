@@ -56,11 +56,18 @@ export function inviteFor(vault: { vid: string; backend?: "ootle"; board?: strin
   return { t: "invite", vid: vault.vid };
 }
 
-/** Whether an invite points at this stored vault (the same vault, where it lives now or where it moved from). */
+/**
+ * Whether an invite points at this stored vault (the same vault, where it lives now or where it moved from).
+ * A plain invite (no board, no relay place) always does: it names a vault the relay created, and the relay
+ * picks those ids at random, so nobody can make one with the id of a vault this wallet has. Such a link is an
+ * older link to this same vault (vault pages left the board out before 23 December 2026). An invite naming
+ * another board or relay place does not: that is the copy-the-id attack.
+ */
 export function inviteMatches(vault: { backend?: "ootle"; board?: string; relayId?: string; movedFrom?: string }, link: { board?: string; relay?: string }): boolean {
+  if (!link.board && !link.relay) return true;
   if (vault.relayId) return link.relay === vault.relayId || (!!link.board && link.board === vault.movedFrom);
-  if (vault.backend === "ootle") return !!link.board && link.board === vault.board;
-  return !link.board && !link.relay;
+  if (vault.backend === "ootle") return !link.relay && link.board === vault.board;
+  return false;
 }
 
 export { HEX };
