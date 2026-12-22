@@ -6,7 +6,7 @@
 import * as wasm from "@chironbuilder/tari-l1-wasm";
 import { importSecretKey } from "./crypto";
 import { DkgError, readThresholdSetup, resendRound2, stepDkg, stepProof, type DkgProgress } from "./dkg";
-import { loadDkgState, loadShare, removeDkgState, saveDkgState, saveShare } from "./shares";
+import { loadDkgState, loadShare, removeDkgState, roundStore, saveDkgState, saveShare } from "./shares";
 import { bindSigner, deriveAudit, postMyProof, postMyPub, readSetup, type AuditKeys, type Setup, type VaultCtx } from "./flow";
 import { bindMessage, claimMySlot, fetchVaultKey, publishVaultKey, sign, spendKeyOf } from "./membership";
 import { loadKit, updateKit } from "./kit";
@@ -238,6 +238,7 @@ export async function refreshSetup(entry: Unlocked): Promise<Setup> {
       setup,
       myIndex,
       audit: entry.audit ?? undefined,
+      rounds: roundStore(entry.wallet, vault.vid, vault.slot),
       tipHeight: async () => (await rpcTip()).height,
       submit: async (txJson) => {
         const out = await rpcSubmit(txJson);
@@ -347,6 +348,7 @@ async function refreshThreshold(entry: Unlocked, meta: VaultMeta): Promise<Setup
     entry.ctx = {
       wasm, relay: entry.relay, vid: vault.vid, network: vault.network, m: vault.m, n: vault.n, slot: vault.slot,
       token: entry.token, signer: entry.signer, setup, myIndex, audit: entry.audit ?? undefined,
+      rounds: roundStore(entry.wallet, vault.vid, vault.slot),
       tipHeight: async () => (await rpcTip()).height,
       submit: async (txJson) => {
         const out = await rpcSubmit(txJson);
@@ -413,6 +415,7 @@ async function refreshMoved(entry: Unlocked): Promise<Setup> {
     entry.ctx = {
       wasm, relay: entry.relay, vid: vault.vid, network: vault.network, m: vault.m, n: vault.n, slot: vault.slot,
       token: entry.token, signer: entry.signer, setup, myIndex, audit: entry.audit ?? undefined,
+      rounds: roundStore(entry.wallet, vault.vid, vault.slot),
       tipHeight: async () => (await rpcTip()).height,
       submit: async (txJson) => {
         const out = await rpcSubmit(txJson);

@@ -1984,6 +1984,31 @@ export class WasmVaultSigner {
         }
     }
     /**
+     * This round's state, for sealed storage so the round can continue after the page closes. It holds
+     * one-time secrets: store it sealed, and store it BEFORE posting what the step that produced it made,
+     * so a restored signer can only ever repeat an output, never make a second, different one. After
+     * `sign` it holds no secrets. Fails when no round has started.
+     * @returns {string}
+     */
+    exportRound() {
+        let deferred2_0;
+        let deferred2_1;
+        try {
+            const ret = wasm.wasmvaultsigner_exportRound(this.__wbg_ptr);
+            var ptr1 = ret[0];
+            var len1 = ret[1];
+            if (ret[3]) {
+                ptr1 = 0; len1 = 0;
+                throw takeFromExternrefTable0(ret[2]);
+            }
+            deferred2_0 = ptr1;
+            deferred2_1 = len1;
+            return getStringFromWasm0(ptr1, len1);
+        } finally {
+            wasm.__wbindgen_free(deferred2_0, deferred2_1, 1);
+        }
+    }
+    /**
      * Exports the member secret for sealed backup. Do not leave this value in JS state.
      * @returns {string}
      */
@@ -2059,6 +2084,34 @@ export class WasmVaultSigner {
         const ret = wasm.wasmvaultsigner_importInputMask(this.__wbg_ptr, ptr0, len0);
         if (ret[1]) {
             throw takeFromExternrefTable0(ret[0]);
+        }
+    }
+    /**
+     * Continues a round from `exportRound`'s record. The signer must be bound (and given its audit
+     * secret and the input mask, as for `approve`). Every stored part is checked again: the public
+     * shares against the secrets, the commitment against this member's key, and an approval by
+     * reviewing the proposal again. Returns the stage reached.
+     * @param {string} record
+     * @returns {string}
+     */
+    importRound(record) {
+        let deferred3_0;
+        let deferred3_1;
+        try {
+            const ptr0 = passStringToWasm0(record, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            const len0 = WASM_VECTOR_LEN;
+            const ret = wasm.wasmvaultsigner_importRound(this.__wbg_ptr, ptr0, len0);
+            var ptr2 = ret[0];
+            var len2 = ret[1];
+            if (ret[3]) {
+                ptr2 = 0; len2 = 0;
+                throw takeFromExternrefTable0(ret[2]);
+            }
+            deferred3_0 = ptr2;
+            deferred3_1 = len2;
+            return getStringFromWasm0(ptr2, len2);
+        } finally {
+            wasm.__wbindgen_free(deferred3_0, deferred3_1, 1);
         }
     }
     /**

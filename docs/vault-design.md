@@ -152,7 +152,16 @@ Cancel is a write of `sweep/<pid>/slot<i>/cancel`. The slot is in the key, so th
 
 A member can be left out of a payment. The request carries `exclude`, a list of slots, and their joins are ignored by every client. "Start this payment again" cancels the current attempt and creates a new request with the same terms that excludes the quorum members who had not done the step the round was waiting on (`stalledSlots`). It is refused if fewer than m members would remain.
 
-Secret nonces and offsets exist only in the signer's wasm memory. A page reload loses them and the round cannot resume. The UI offers "Start this payment again" (above).
+**Approvers do not need to be online together.** Until 23 December 2026 a signer's secret nonces and offset lived only in wasm memory, so every approver's page had to stay open on the payment until it was signed. Now each signer saves its round between visits and continues it the next time the member opens the vault:
+
+- `WasmVaultSigner.exportRound` gives the round so far: the session, the three one-time secrets, the reveal and the commitment, then the commitments seen, then the approval (proposal, receipt, reveals and the signer's own gate). After `sign` the record holds no secrets, only that the round is signed. The wallet keeps it in localStorage, sealed under a key derived from the wallet seed (the same way as a threshold share), separately per vault, slot and payment. It never goes into a backup file, and it is deleted when the payment is sent or cancelled.
+- `importRound` rebuilds the signer and checks every stored part again. The public shares must follow from the stored secrets, the commitment must be this member's own, and an approval is reviewed again exactly as `approve` does, with the stored gate checked as this signer's own signature. A changed record restores nothing.
+- **Save before post.** Every step saves the new record before anything it produced is posted, and a signed round keeps its partial and only ever posts that one again. So a restored signer can repeat an output but never make a second, different one with the same secrets. A crash between signing and saving leaves nothing posted, and signing again over the same gates gives the same partial (tested).
+- **One step at a time.** Each step loads the saved record, acts and saves under a lock per vault and slot (the Web Locks API across tabs, a queue within a tab). Without the lock, two tabs of one member started two rounds and the payment failed (tested); with it, two tabs sign once.
+- Whenever a member has the vault open, the wallet carries on with every payment that member already approved. It never joins or approves anything new. A fully signed payment request is sent by whichever approver's wallet gets there first: every approver agreed to it. An automatic send waits a minute after any earlier attempt, and the member's own click sends at once.
+- A payment takes a few visits per approver (commit, reveal, approve, sign each need everyone's previous step). In the tests a 2-of-3 payment finished in 5 visits taken in turn.
+
+A round started on another device or browser, or before this change, cannot be continued from here. The UI says so and offers "Start this payment again" (above). Two devices of one member that both commit lose the race on the write-once commit item; the loser's reveal is refused by its own signer, so its secrets are never used.
 
 ![Payment states](img/states.svg)
 
@@ -247,7 +256,7 @@ Each paragraph says what the attacker tries, what stops them, and what is left.
 
 **Rogue-key attack on the aggregate.** Addressed by proof of possession over a common message, the all-subsets non-identity check and commit-before-reveal. See 3.2 for the argument and its limits.
 
-**Nonce reuse or bias.** Nonces are fresh per round, held only in memory, never persisted, and committed before they are revealed. A reload makes the round unfinishable rather than resumable.
+**Nonce reuse or bias.** Nonces are fresh per round and committed before they are revealed. They are saved between visits only sealed, and only under the save-before-post rule of section 4, which keeps any restored signer from producing a second, different output with them; a lock stops two tabs acting on one round at once. A relay that showed a member different gates on two visits gets nothing new: the member's partial is saved before it is posted and is the only one ever sent.
 
 **A payment that is not what the approver sees.** Each approver's client compares the request to the signer's own review, and each signer's `verify_proposal` rebuilds the recipient output and checks the totals. A coordinator or relay cannot redirect funds without every honest signer noticing. There is no second trusted display; a user who approves without reading approves what was shown.
 

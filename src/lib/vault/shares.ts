@@ -64,3 +64,32 @@ export async function loadDkgState(wallet: Wallet, vid: string): Promise<string 
 export function removeDkgState(vid: string): void {
   localStorage.removeItem(DKG_PREFIX + vid);
 }
+
+// A payment's signing progress for this member (flow.ts `RoundStore`). It holds one-time signing secrets until
+// the member has signed, so it is sealed the same way, never goes into a backup, and is removed when the
+// payment is sent or cancelled.
+const ROUND_PREFIX = "tari-l1-wallet/vault-round/";
+
+export function roundStore(wallet: Wallet, vid: string, slot: number) {
+  const name = (sid: string) => `${ROUND_PREFIX}${vid}/${slot}/${sid}`;
+  const aad = (sid: string) => `${KIND}-round|${vid}|${slot}|${sid}`;
+  return {
+    async load(sid: string): Promise<{ round: string; partial?: string } | null> {
+      try {
+        const raw = localStorage.getItem(name(sid));
+        if (!raw) return null;
+        const opened = await open<{ round: string; partial?: string }>(await keyFor(wallet, 0), aad(sid), raw);
+        if (typeof opened.round !== "string" || (opened.partial !== undefined && typeof opened.partial !== "string")) return null;
+        return opened;
+      } catch {
+        return null;
+      }
+    },
+    async save(sid: string, record: { round: string; partial?: string }): Promise<void> {
+      localStorage.setItem(name(sid), await seal(await keyFor(wallet, 0), aad(sid), record));
+    },
+    async remove(sid: string): Promise<void> {
+      localStorage.removeItem(name(sid));
+    },
+  };
+}

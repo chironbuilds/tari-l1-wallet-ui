@@ -333,6 +333,74 @@ async function runSweep(m, n, quorumIdx, label, threshold = false) {
   return { g, sid, link, view, deposit, ctxs, recipient, relayR };
 }
 
+// Asynchronous signing: approvers never online together. Each visit is a fresh page (a new signer, nothing in
+// memory); only the member's saved round store carries over, as localStorage does in the wallet.
+async function asyncPayment(threshold) {
+  const g = threshold ? await formThresholdGroup(2, 3, { audit: true }) : await formGroup(2, 3, undefined, true);
+  const funder = new wasm.WasmWallet("esmeralda");
+  const d = JSON.parse(funder.createVaultInput(g.setup.record, 5_000_000n));
+  const dep = await flow.postDeposit(g.members[0].relay, g.members[0].token, { outputJson: d.outputJson, inputMaskHex: d.inputMaskHex, valueMicro: "5000000", fundedAt: Date.now() });
+  const stores = new Map();
+  const signs = new Map();
+  const submitted = [];
+  const storeOf = (slot) => {
+    if (!stores.has(slot)) {
+      const m = new Map();
+      // `slow`: loading takes a while, so two tabs both read the saved round before either saves.
+      stores.set(slot, { slow: false, load: async (sid) => { const out = m.has(sid) ? JSON.parse(m.get(sid)) : null; if (stores.get(slot).slow) await new Promise((r) => setTimeout(r, 40)); return out; }, save: async (sid, r) => void m.set(sid, JSON.stringify(r)), remove: async (sid) => void m.delete(sid), m });
+    }
+    return stores.get(slot);
+  };
+  // A new page for this member: a fresh signer from its key, bound again; no round in memory.
+  const visit = (mem) => {
+    const signer = threshold
+      ? wasm.WasmVaultSigner.fromSecretKeyHex("esmeralda", mem.signer.exportSecretKeyHex())
+      : wasm.WasmVaultSigner.fromSecretKeyHex("esmeralda", mem.signer.exportSecretKeyHex());
+    flow.bindSigner(signer, g.setup, g.audit?.secretHex);
+    const sign = signer.sign.bind(signer);
+    signer.sign = (x) => { signs.set(mem.slot, (signs.get(mem.slot) ?? 0) + 1); return sign(x); };
+    return { ...ctxFor(g, mem, 2, 3), signer, rounds: storeOf(mem.slot), submit: async (tx) => { submitted.push(tx); return { accepted: true, result: "ACCEPTED" }; } };
+  };
+  const [a, b] = [g.members[0], g.members[2]];
+  const rcp = new wasm.WasmWallet("esmeralda");
+  const { pid } = await flow.createPaymentRequest(visit(a), { deposit: dep, recipient: rcp.getAddress().toBase58(), amountMicro: 2_000_000n, feeMicro: 1000n });
+  await flow.joinPayment(visit(a), pid); // A approves and closes the page
+  await new Promise((r) => setTimeout(r, 5));
+  await flow.joinPayment(visit(b), pid); // later, B approves and closes the page
+  let view = null, visits = 0;
+  for (let r = 0; r < 12 && view?.phase !== "published"; r++) {
+    for (const mem of [b, a]) {
+      // one visit at a time, never two members at once
+      ({ view } = await flow.continuePayment(visit(mem), pid));
+      visits++;
+      if (view?.phase === "published") break;
+    }
+  }
+  const label = threshold ? "threshold" : "multisig";
+  check(`async (${label}): approvers who are never online together finish a payment, one visit at a time`, view?.phase === "published", `${view?.phase} after ${visits} visits`);
+  console.log(`    async ${label}: published after ${visits} visits in turn`);
+  if (view?.finalTx) wasm.WasmVaultAssembler.validateFinal(g.setup.record, view.finalTx, 10n);
+  check(`async (${label}): each approver signed exactly once across all its visits`, signs.get(a.slot) === 1 && signs.get(b.slot) === 1, JSON.stringify([...signs]));
+  check(`async (${label}): the sent transaction is the final one, and saved rounds are gone after sending`,
+    submitted.length >= 1 && submitted.every((t) => t === view.finalTx) && (await (async () => { await flow.continuePayment(visit(a), pid); await flow.continuePayment(visit(b), pid); return !storeOf(a.slot).m.size && !storeOf(b.slot).m.size; })()));
+
+  // Two tabs of the same member at once, on a new payment: one signature, one partial.
+  const d2 = JSON.parse(funder.createVaultInput(g.setup.record, 5_000_000n));
+  const dep2 = await flow.postDeposit(g.members[0].relay, g.members[0].token, { outputJson: d2.outputJson, inputMaskHex: d2.inputMaskHex, valueMicro: "5000000", fundedAt: Date.now() });
+  signs.clear();
+  storeOf(a.slot).slow = true;
+  const { pid: pid2 } = await flow.createPaymentRequest(visit(a), { deposit: dep2, recipient: rcp.getAddress().toBase58(), amountMicro: 1_000_000n, feeMicro: 1000n });
+  await flow.joinPayment(visit(a), pid2);
+  await new Promise((r) => setTimeout(r, 5));
+  await flow.joinPayment(visit(b), pid2);
+  let v2 = null;
+  for (let r = 0; r < 12 && v2?.phase !== "published"; r++) {
+    const out = await Promise.all([flow.continuePayment(visit(a), pid2), flow.continuePayment(visit(a), pid2), flow.continuePayment(visit(b), pid2)]);
+    v2 = out[2].view;
+  }
+  check(`async (${label}): two tabs of one member at once still sign once`, v2?.phase === "published" && signs.get(a.slot) === 1, `${v2?.phase} ${JSON.stringify([...signs])}`);
+}
+
 async function boardPayment(board) {
   const t0 = Date.now();
   const lap = (what) => board.live && console.log(`    ${what}: ${((Date.now() - t0) / 1000).toFixed(0)} s, ${board.writes} writes`);
@@ -379,6 +447,8 @@ try {
     await boardPayment(await liveBoard(process.env.LIVE_BOARD));
     throw "live-done";
   }
+  await asyncPayment(false);
+  await asyncPayment(true);
   await runSweep(2, 3, [0, 2], "2-of-3");
   await runSweep(3, 5, [1, 3, 4], "3-of-5");
   const big = await runSweep(5, 7, [0, 1, 3, 5, 6], "5-of-7");

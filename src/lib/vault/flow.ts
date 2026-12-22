@@ -263,8 +263,42 @@ export interface VaultCtx {
   audit?: AuditKeys;
   tipHeight: () => Promise<number>;
   submit: (txJson: string) => Promise<{ accepted: boolean; result: string }>;
-  /** The sweep the signer's in-memory round state belongs to. Signer state cannot survive a reload. */
+  /** The sweep the signer's in-memory round state belongs to. */
   activeSid?: string;
+  /**
+   * Where this member's signing progress for each payment is kept between visits (sealed). With it a
+   * payment no longer needs every approver online at once. Without it the round lives in memory only.
+   */
+  rounds?: RoundStore;
+}
+
+/** A signer's saved round for one payment: `exportRound`'s record, and the partial once signed. */
+export interface RoundRecord {
+  round: string;
+  partial?: string;
+}
+
+export interface RoundStore {
+  load(sid: string): Promise<RoundRecord | null>;
+  save(sid: string, record: RoundRecord): Promise<void>;
+  remove(sid: string): Promise<void>;
+}
+
+// One signing step at a time per vault: the signer object is shared by every payment of the vault, and
+// another tab of the same wallet must not act on a round between this tab's loading and saving it.
+const inTab = new Map<string, Promise<unknown>>();
+async function oneAtATime<T>(name: string, run: () => Promise<T>): Promise<T> {
+  const before = inTab.get(name) ?? Promise.resolve();
+  const mine = before.catch(() => undefined).then(() => {
+    const locks = (globalThis as { navigator?: { locks?: { request: (n: string, f: () => Promise<T>) => Promise<T> } } }).navigator?.locks;
+    return locks ? locks.request(name, run) : run();
+  });
+  inTab.set(name, mine);
+  try {
+    return await mine;
+  } finally {
+    if (inTab.get(name) === mine) inTab.delete(name);
+  }
 }
 
 /** Builds the signing session for a payment and its secret nonces, without writing anything. */
@@ -335,6 +369,8 @@ export interface SweepView {
   receipt: string | null;
   finalTx: string | null;
   published: { accepted: boolean; result: string; at: number } | null;
+  /** When any member last tried to send the final transaction (ms), 0 if never. */
+  lastSendAt: number;
   /** Position of this member in the quorum, or null if it is not a signer for this sweep. */
   myPosition: number | null;
   mine: { committed: boolean; revealed: boolean; approved: boolean; signed: boolean };
@@ -402,9 +438,11 @@ export async function readSweep(ctx: VaultCtx, sid: string): Promise<SweepView |
   const receipt = proposal ? text(await ctx.relay.get(`r/${sid}/receipt`, receiptCrypto)) : null;
 
   let published: SweepView["published"] = null;
+  let lastSendAt = 0;
   for (const [key, value] of Object.entries(items)) {
     if (!key.startsWith(`sweep/${sid}/pub-`)) continue;
     const p = value as { accepted: boolean; result: string; at: number };
+    if (Number.isFinite(p?.at)) lastSendAt = Math.max(lastSendAt, p.at);
     if (p?.accepted) published = p;
     else if (!published) published = { ...p, accepted: false };
   }
@@ -439,6 +477,7 @@ export async function readSweep(ctx: VaultCtx, sid: string): Promise<SweepView |
     receipt,
     finalTx,
     published,
+    lastSendAt,
     myPosition: pos,
     mine: {
       committed: pos !== null && commits[pos] !== null,
@@ -463,7 +502,7 @@ export interface AdvanceOptions {
   /** Help finish the sweep: build the proposal, assemble the final transaction. */
   assemble?: boolean;
   /** Broadcast the finished transaction. */
-  publish?: boolean;
+  publish?: boolean | "auto";
 }
 
 /** A deposit by id: either recorded on the relay, or the change of an earlier published payment. */
@@ -549,29 +588,90 @@ export async function cancelSweep(ctx: VaultCtx, sid: string): Promise<void> {
 }
 
 export async function advanceSweep(ctx: VaultCtx, sid: string, opts: AdvanceOptions = {}): Promise<SweepView> {
+  return oneAtATime(`outruna-vault-round|${ctx.vid}|${ctx.slot}`, () => advanceLocked(ctx, sid, opts));
+}
+
+/** Stage order of a saved round record. */
+const STAGES = ["committed", "revealed", "approved", "signed"];
+
+async function advanceLocked(ctx: VaultCtx, sid: string, opts: AdvanceOptions): Promise<SweepView> {
   let view = await readSweep(ctx, sid);
   if (!view) throw new Error("this payment does not exist in this vault");
-  if (view.phase === "cancelled") return view;
+  if (view.phase === "cancelled" || view.phase === "published") {
+    // Nothing of this round can be used again; its saved secrets go.
+    if (ctx.rounds) await ctx.rounds.remove(sid);
+    if (ctx.activeSid === sid) {
+      ctx.activeSid = undefined;
+      rebind(ctx);
+    }
+    return view;
+  }
   const dep = await depositFor(ctx, view);
   const slotOf = (position: number) => ctx.setup.members[view!.terms.quorum[position]].slot;
   const pos = view.myPosition;
+
+  // My saved round for this payment (another visit, another tab). The saved copy is what counts: the
+  // signer is loaded from it unless it already holds exactly that, so this tab never acts on a round
+  // older than what was saved.
+  let saved: RoundRecord | null = ctx.rounds ? await ctx.rounds.load(sid) : null;
+  if (saved) {
+    let held: string | null = null;
+    if (ctx.activeSid === sid) {
+      try { held = ctx.signer.exportRound(); } catch { held = null; }
+    }
+    if (held !== saved.round) {
+      rebind(ctx);
+      ctx.signer.importInputMask(dep.inputMaskHex);
+      try {
+        ctx.signer.importRound(saved.round);
+        ctx.activeSid = sid;
+      } catch {
+        // Not usable (a different vault setup, or changed): treated as lost, like a reload used to be.
+        rebind(ctx);
+        if (ctx.activeSid === sid) ctx.activeSid = undefined;
+        saved = null;
+      }
+    }
+    view = (await readSweep(ctx, sid))!;
+  }
+  /** Saves the round, sealed, before anything it produced is posted. */
+  const keep = async (partial?: string) => {
+    saved = { round: ctx.signer.exportRound(), ...(partial ? { partial } : saved?.partial ? { partial: saved.partial } : {}) };
+    if (ctx.rounds) await ctx.rounds.save(sid, saved);
+  };
+  /** Posts what the saved round has produced and the board does not show yet (a post that failed before). */
+  const repost = async () => {
+    if (!saved || pos === null) return;
+    const rec = JSON.parse(saved.round) as { stage: string; commitment?: unknown; reveal?: unknown; approval?: { gate?: unknown } };
+    const at = STAGES.indexOf(rec.stage);
+    const key = (leaf: string) => slotKey(`sweep/${sid}`, ctx.slot, leaf);
+    let posted = false;
+    if (at >= 0 && rec.commitment && !view!.mine.committed) { await ctx.relay.put(key("commit"), ctx.token, rec.commitment); posted = true; }
+    if (at >= 1 && rec.reveal && !view!.mine.revealed) { await ctx.relay.put(key("reveal"), ctx.token, rec.reveal); posted = true; }
+    if (at >= 2 && rec.approval?.gate && !view!.mine.approved) { await ctx.relay.put(key("gate"), ctx.token, rec.approval.gate); posted = true; }
+    if (at >= 3 && saved.partial && !view!.mine.signed) { await ctx.relay.put(key("partial"), ctx.token, JSON.parse(saved.partial)); posted = true; }
+    if (posted) view = (await readSweep(ctx, sid))!;
+  };
+  // A signed round (after sign it holds no secrets) keeps the partial: from the record, never signed anew.
+  if (saved && STAGES.indexOf((JSON.parse(saved.round) as { stage: string }).stage) === 3 && !saved.partial) saved = null;
+  await repost();
 
   // 1. Join: commit to this round's nonces.
   if (opts.join && pos !== null && !view.mine.committed && !view.live) {
     rebind(ctx); // fresh, idle signer for a new round
     ctx.signer.importInputMask(dep.inputMaskHex);
-    const commitment = ctx.signer.beginRound(view.meta.session);
+    ctx.signer.beginRound(view.meta.session);
     ctx.activeSid = sid;
-    await ctx.relay.put(slotKey(`sweep/${sid}`, ctx.slot, "commit"), ctx.token, JSON.parse(commitment));
-    view = (await readSweep(ctx, sid))!;
+    await keep();
+    await repost();
   }
   const live = ctx.activeSid === sid;
 
   // 2. Everyone committed: reveal.
   if (live && pos !== null && view.mine.committed && !view.mine.revealed && view.commits.every((c) => c !== null)) {
-    const reveal = ctx.signer.reveal(`[${view.commits.join(",")}]`);
-    await ctx.relay.put(slotKey(`sweep/${sid}`, ctx.slot, "reveal"), ctx.token, JSON.parse(reveal));
-    view = (await readSweep(ctx, sid))!;
+    ctx.signer.reveal(`[${view.commits.join(",")}]`);
+    await keep();
+    await repost();
   }
 
   // 3. Everyone revealed: any group member can build the single proposal (first writer wins).
@@ -624,16 +724,17 @@ export async function advanceSweep(ctx: VaultCtx, sid: string, opts: AdvanceOpti
       }
     }
     ctx.signer.importInputMask(dep.inputMaskHex);
-    const gate = ctx.signer.approve(view.proposal, view.receipt ?? "", `[${view.reveals.join(",")}]`);
-    await ctx.relay.put(slotKey(`sweep/${sid}`, ctx.slot, "gate"), ctx.token, JSON.parse(gate));
-    view = (await readSweep(ctx, sid))!;
+    ctx.signer.approve(view.proposal, view.receipt ?? "", `[${view.reveals.join(",")}]`);
+    await keep();
+    await repost();
   }
 
-  // 6. All gates in: contribute the partial signature.
-  if (live && pos !== null && view.mine.approved && !view.mine.signed && view.gates.every((g) => g !== null)) {
+  // 6. All gates in: contribute the partial signature. It is saved before it is posted, and a signed
+  // round only ever posts that saved partial again.
+  if (live && pos !== null && view.mine.approved && !view.mine.signed && !saved?.partial && view.gates.every((g) => g !== null)) {
     const partial = ctx.signer.sign(`[${view.gates.join(",")}]`);
-    await ctx.relay.put(slotKey(`sweep/${sid}`, ctx.slot, "partial"), ctx.token, JSON.parse(partial));
-    view = (await readSweep(ctx, sid))!;
+    await keep(partial);
+    await repost();
   }
 
   // 7. All partials in: anyone assembles the final transaction.
@@ -662,8 +763,11 @@ export async function advanceSweep(ctx: VaultCtx, sid: string, opts: AdvanceOpti
     view = (await readSweep(ctx, sid))!;
   }
 
-  // 8. Broadcast. The wasm re-validates the transaction against the policy before it leaves.
-  if (opts.publish && view.finalTx && !view.published?.accepted) {
+  // 8. Broadcast. The wasm re-validates the transaction against the policy before it leaves. An automatic
+  // send waits a minute after any member's earlier attempt, so open pages do not keep resending a
+  // transaction the network refused; the member's own click sends at once.
+  const sendNow = opts.publish === true || (opts.publish === "auto" && Date.now() - view.lastSendAt > 60_000);
+  if (sendNow && view.finalTx && !view.published?.accepted) {
     ctx.wasm.WasmVaultAssembler.validateFinal(ctx.setup.record!, view.finalTx, BigInt(await ctx.tipHeight()));
     const out = await ctx.submit(view.finalTx);
     await ctx.relay.put(`sweep/${sid}/pub-${randomHex(4)}`, ctx.token, { accepted: out.accepted, result: out.result, at: Date.now() });
@@ -822,6 +926,41 @@ export async function ensureSession(ctx: VaultCtx, pid: string): Promise<boolean
     req.terms.requireReceipt !== true,
   );
   return ctx.relay.put(`sweep/${pid}/meta`, ctx.token, meta);
+}
+
+/**
+ * Takes every step this member has agreed to on one payment: creates the signing session once enough
+ * members approved, then advances the signing round. Run when a payment is open and, for payments this
+ * member already approved, in the background whenever the vault is open: with the round saved between
+ * visits, approvers do not need to be online at the same time.
+ *
+ * Consent is never implied: `join` and `approve` only come from the member's own clicks, except that
+ * approving a payment request is the consent (the wallet still refuses unless its own review of the
+ * proposal matches the request exactly). A fully signed payment request is sent by whichever approver's
+ * wallet gets there first; every approver agreed to it.
+ */
+export async function continuePayment(
+  ctx: VaultCtx,
+  sid: string,
+  opts: { join?: boolean; approve?: boolean; publish?: boolean } = {},
+): Promise<{ summary: PaymentSummary; view: SweepView | null }> {
+  let current = await readPayment(ctx, sid);
+  if (!current) throw new Error("this payment does not exist in this vault");
+  if (!current.sweep && current.request && !current.request.cancelled && current.request.joins.length >= ctx.m) {
+    await ensureSession(ctx, sid);
+    current = (await readPayment(ctx, sid)) ?? current;
+  }
+  if (!current.sweep) return { summary: current, view: null };
+  const req = current.request;
+  const iJoined = !!opts.join || !!req?.iJoined;
+  const view = await advanceSweep(ctx, sid, {
+    assemble: true,
+    join: iJoined,
+    approve: req ? iJoined : !!opts.approve,
+    expect: req ? { recipient: req.terms.recipient, amountMicro: BigInt(req.terms.amountMicro), feeMicro: BigInt(req.terms.feeMicro) } : undefined,
+    publish: opts.publish ? true : req && iJoined ? "auto" : false,
+  });
+  return { summary: current, view };
 }
 
 export interface PaymentSummary {

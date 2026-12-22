@@ -6,7 +6,7 @@ import { useToast } from "../toast";
 import { formatMicro, tariToMicro, truncMiddle } from "../../lib/format";
 import { FEATURES_AND_SCRIPTS_BYTES, broadcastBaseUrl, parseAddress, submitViaMiddleware } from "../../lib/tari";
 import {
-  createPaymentRequest, joinPayment, postDeposit, readBook, unusedDeposits,
+  continuePayment, createPaymentRequest, joinPayment, postDeposit, readBook, unusedDeposits,
   type Deposit, type PaymentSummary, type RecipientLink, type Setup,
 } from "../../lib/vault/flow";
 import { keepKitDeposits, refreshSetup, wasm, type Unlocked } from "../../lib/vault/runtime";
@@ -188,6 +188,17 @@ function Ready({ entry, onBack, openSid }: { entry: Unlocked; onBack: () => void
       // Kept in this browser's recovery kit: what a move off the board carries if the board is gone by then.
       void keepKitDeposits(entry, unusedDeposits(book, (p) => p.phase === "published"));
       const list = book.payments;
+      // Carry on with every payment this member already approved (signing progress is saved between
+      // visits, so approvers do not need to be online together). Never joins or approves anything new.
+      for (const p of list) {
+        if (p.phase === "published" || p.phase === "cancelled") continue;
+        if (!p.request?.iJoined && !p.sweep?.mine.committed) continue;
+        try {
+          await continuePayment(ctx, p.id);
+        } catch {
+          /* shown when the payment is opened; retried on the next poll */
+        }
+      }
       setDeposits(book.deposits);
       setPayments(list);
       setLoaded(true);

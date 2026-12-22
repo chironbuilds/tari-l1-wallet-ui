@@ -3,7 +3,7 @@ import { ArrowLeft, CheckCircle2, ShieldAlert } from "lucide-react";
 import { Badge, Button, Card, CopyButton } from "../ui";
 import { useToast } from "../toast";
 import { formatMicro, truncMiddle } from "../../lib/format";
-import { BadPartialError, advanceSweep, cancelSweep, createPaymentRequest, ensureSession, joinPayment, readPayment, resolveDeposit, reviewTerms, stalledSlots, type PaymentSummary, type SweepView, type VaultCtx } from "../../lib/vault/flow";
+import { BadPartialError, cancelSweep, continuePayment, createPaymentRequest, joinPayment, readPayment, resolveDeposit, reviewTerms, stalledSlots, type PaymentSummary, type SweepView, type VaultCtx } from "../../lib/vault/flow";
 import { linkUrl } from "../../lib/vault/links";
 import type { StoredVault } from "../../lib/vault/storage";
 import { PhaseBadge } from "./VaultHome";
@@ -23,43 +23,17 @@ export function PaymentCard({ ctx, vault, sid, onBack }: { ctx: VaultCtx; vault:
   const [publishing, setPublishing] = useState(false);
   const reviewedFor = useRef<string | null>(null);
 
-  // Mid-signing state lives only in memory (by design), so warn before the page is closed or reloaded.
-  const signingInFlight = !!view && view.live && view.mine.committed && !view.mine.signed && view.phase !== "published" && view.phase !== "cancelled";
-  useEffect(() => {
-    if (!signingInFlight) return;
-    const warn = (e: BeforeUnloadEvent) => {
-      e.preventDefault();
-      e.returnValue = "";
-    };
-    window.addEventListener("beforeunload", warn);
-    return () => window.removeEventListener("beforeunload", warn);
-  }, [signingInFlight]);
 
   const step = async (opts: { join?: boolean; approve?: boolean; publish?: boolean } = {}) => {
-    let current = await readPayment(ctx, sid);
-    if (!current) throw new Error("this payment does not exist in this vault");
-    // Enough members have joined: any client creates the signing session (one winner, write-once).
-    if (!current.sweep && current.request && !current.request.cancelled && current.request.joins.length >= ctx.m) {
-      await ensureSession(ctx, sid);
-      current = (await readPayment(ctx, sid)) ?? current;
-    }
-    setSummary(current);
-    if (!current.sweep) {
-      setError(null);
-      return null;
-    }
-    const req = current.request;
-    const iJoined = joined || opts.join || !!req?.iJoined;
     // One click: approving a payment request is joining it. Whoever approved is part of the quorum (the
     // first m to approve), and their signer approves automatically, but only if its own review of the
     // proposal matches the terms in the request exactly.
-    const next = await advanceSweep(ctx, sid, {
-      assemble: true,
-      join: iJoined,
-      approve: req ? iJoined : approved || opts.approve,
-      expect: req ? { recipient: req.terms.recipient, amountMicro: BigInt(req.terms.amountMicro), feeMicro: BigInt(req.terms.feeMicro) } : undefined,
-      publish: opts.publish,
-    });
+    const { summary: current, view: next } = await continuePayment(ctx, sid, { join: joined || opts.join, approve: approved || opts.approve, publish: opts.publish });
+    setSummary(current);
+    if (!next) {
+      setError(null);
+      return null;
+    }
     setView(next);
     setError(null);
     if (next.proposal && next.receipt && reviewedFor.current !== next.proposal && next.mine.revealed && !next.mine.approved) {
@@ -187,7 +161,7 @@ export function PaymentCard({ ctx, vault, sid, onBack }: { ctx: VaultCtx; vault:
               </div>
             )}
             {!r.iJoined && r.joins.length >= ctx.m && <Note>Enough members have already approved this payment, so you are not needed for it.</Note>}
-            {r.iJoined && r.joins.length < ctx.m && <Note>You approved. Waiting for {ctx.m - r.joins.length} more member{ctx.m - r.joins.length === 1 ? "" : "s"}. Keep this page open.</Note>}
+            {r.iJoined && r.joins.length < ctx.m && <Note>You approved. Waiting for {ctx.m - r.joins.length} more member{ctx.m - r.joins.length === 1 ? "" : "s"}. You can close this page: your wallet carries on with this payment whenever you open the vault.</Note>}
             <Button variant="outline" loading={busy} onClick={() => void cancel()}>Cancel this payment</Button>
           </>
         )}
@@ -253,7 +227,7 @@ export function PaymentCard({ ctx, vault, sid, onBack }: { ctx: VaultCtx; vault:
 
       {stale && (
         <Note tone="warn">
-          This page was reloaded while this payment was in progress, so your signing state for it is gone (it is never saved, for safety). The payment cannot finish. Start it again with the same details: the old one is cancelled and the funds stay in the vault.
+          This browser does not have your signing progress for this payment (it was started on another device or browser, or before signing progress was saved). The payment cannot finish from here. Open it where you approved it, or start it again with the same details: the old one is cancelled and the funds stay in the vault.
         </Note>
       )}
       {stale && (
@@ -282,8 +256,8 @@ export function PaymentCard({ ctx, vault, sid, onBack }: { ctx: VaultCtx; vault:
       {isSigner && view.mine.committed && view.live && view.phase !== "published" && !view.mine.approved && view.phase !== "review" && (
         <Note>
           {waitingFor.length > 0
-            ? `Your approval is in. Waiting for ${waitingFor.map(nameOf).join(" and ")} to open this payment in their wallet: signing happens live, so every approver's page must be open on it at the same time. Keep this page open.`
-            : "Your approval is in. Preparing the payment with the other approvers. Keep this page open."}
+            ? `Your approval is in. Waiting for ${waitingFor.map(nameOf).join(" and ")} to open the vault in their wallet. Nobody needs to be online at the same time: you can close this page, and your wallet carries on whenever you open the vault.`
+            : "Your approval is in. Preparing the payment with the other approvers. You can close this page: your wallet carries on whenever you open the vault."}
         </Note>
       )}
 

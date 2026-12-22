@@ -478,6 +478,13 @@ export class WasmVaultSigner {
      */
     enrollmentProofWithAudit(members_json: string, threshold: number, audit_key_hex: string): string;
     /**
+     * This round's state, for sealed storage so the round can continue after the page closes. It holds
+     * one-time secrets: store it sealed, and store it BEFORE posting what the step that produced it made,
+     * so a restored signer can only ever repeat an output, never make a second, different one. After
+     * `sign` it holds no secrets. Fails when no round has started.
+     */
+    exportRound(): string;
+    /**
      * Exports the member secret for sealed backup. Do not leave this value in JS state.
      */
     exportSecretKeyHex(): string;
@@ -494,6 +501,13 @@ export class WasmVaultSigner {
      * Imports the vault input commitment mask (deposit record). Stays inside this object.
      */
     importInputMask(mask_hex: string): void;
+    /**
+     * Continues a round from `exportRound`'s record. The signer must be bound (and given its audit
+     * secret and the input mask, as for `approve`). Every stored part is checked again: the public
+     * shares against the secrets, the commitment against this member's key, and an approval by
+     * reviewing the proposal again. Returns the stage reached.
+     */
+    importRound(record: string): string;
     /**
      * Generates an independent member key. The secret stays inside this object.
      */
