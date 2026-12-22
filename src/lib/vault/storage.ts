@@ -22,6 +22,11 @@ export interface StoredVault {
   /** For an Ootle vault, the board's component address. The vault id is the vault's own and does not change if
    *  the vault moves to another board. */
   board?: string;
+  /** Set once the vault has moved to the relay (its board could not be reached): its id there, which is a hash
+   *  of the vault's description (move.ts). The vault id, keys and funds are unchanged. */
+  relayId?: string;
+  /** The board the vault moved from, kept for reference. */
+  movedFrom?: string;
   createdAt: number;
 }
 

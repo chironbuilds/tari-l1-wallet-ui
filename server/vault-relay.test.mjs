@@ -215,3 +215,45 @@ test("the threshold flag is recorded, defaults to off, must be a boolean, and ma
   assert.equal(both[0], 200);
   assert.deepEqual([meta(both[1].vid).threshold, meta(both[1].vid).audit], [true, true]);
 });
+
+test("adopting a vault from elsewhere: the id is the hash of its whole description, idempotent, unsquattable", () => {
+  const relay = createRelay({ now: () => 1_000_000, verifyMember });
+  const addresses = Array.from({ length: 3 }, address);
+  const vault = crypto.randomBytes(32).toString("hex");
+  const desc = { vault, m: 2, n: 3, network: "esmeralda", addresses, audit: true, threshold: true };
+  const adopt = (b, ip = "ip" + Math.random()) => relay.handle("POST", "/api/vault/adopt", {}, JSON.stringify(b), ip);
+  const expected = crypto.createHash("sha256").update(JSON.stringify(["outruna-vault-relay-adopt-v1", vault, "esmeralda", 2, 3, addresses, true, true])).digest("hex");
+  const [s1, b1] = adopt(desc);
+  assert.equal(s1, 200);
+  assert.equal(b1.vid, expected, "every member computes the same id");
+  assert.deepEqual(adopt(desc)[1], { vid: expected, existing: true }, "a second member arrives at the same vault");
+  // the same vault id with another member list, threshold or flag is a different vault, not a takeover
+  const other = [addresses[0], addresses[1], address()];
+  for (const change of [{ addresses: other }, { m: 3 }, { audit: false }, { threshold: false }, { network: "nextnet" }]) {
+    const [s, b] = adopt({ ...desc, ...change });
+    assert.equal(s, 200);
+    assert.notEqual(b.vid, expected, JSON.stringify(change));
+  }
+  const meta = relay.handle("GET", `/api/vault/${expected}/meta`, {}, "", "ip1")[1];
+  assert.equal(meta.adoptedFrom, vault);
+  assert.deepEqual([meta.audit, meta.threshold, meta.addresses], [true, true, addresses]);
+  for (const bad of [{ ...desc, vault: "zz" }, { ...desc, vault: undefined }, { ...desc, m: 1 }, { ...desc, addresses: [addresses[0], addresses[0], addresses[1]] }]) {
+    assert.equal(adopt(bad)[0], 400);
+  }
+});
+
+test("in an adopted vault each member sends vault key copies in its own name only", () => {
+  const relay = createRelay({ now: () => 1_000_000, verifyMember });
+  const addresses = Array.from({ length: 3 }, address);
+  const [, { vid }] = relay.handle("POST", "/api/vault/adopt", {}, JSON.stringify({ vault: tok(), m: 2, n: 3, network: "esmeralda", addresses, audit: true, threshold: false }), "ip");
+  const tokens = [tok(), tok(), tok()];
+  tokens.forEach((t, slot) => {
+    const tokenHash = sha(t);
+    assert.equal(relay.handle("POST", `/api/vault/${vid}/claim`, {}, JSON.stringify({ slot, tokenHash, nonceHex: "11".repeat(32), signatureHex: signFor(addresses[slot], "item", `claim:${vid}:${slot}:${tokenHash}`) }), "ip")[0], 200);
+  });
+  const put = (key, token) => relay.handle("PUT", `/api/vault/${vid}/item/${key}`, { "x-slot-token": token }, "v", "ip")[0];
+  assert.equal(put("keys/slot1/to-2", tokens[1]), 200);
+  assert.equal(put("keys/slot1/to-0", tokens[2]), 403, "member 2 cannot send as member 1");
+  assert.equal(put("keys/to-2", tokens[0]), 403, "no creator-style copies in an adopted vault");
+  assert.equal(put("keys/to-1", tokens[1]), 403);
+});

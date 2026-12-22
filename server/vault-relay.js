@@ -14,6 +14,10 @@
 // creator nor the relay can speak for a member.
 //
 //   POST /api/vault/create                  {m, n, network, addresses: [base58 x n]} -> {vid}
+//   POST /api/vault/adopt                   {vault, m, n, network, addresses, audit, threshold} -> {vid}
+//        A vault that already exists elsewhere (an Ootle board that can no longer be reached) gets a mailbox
+//        here. Its relay id is the sha256 of its whole description, so every member who moves arrives at the
+//        same place without a new link, and nobody can take that place with another member list.
 //   POST /api/vault/:vid/claim              {slot, tokenHash, nonceHex, signatureHex} (write-once per slot)
 //   GET  /api/vault/:vid/meta               -> {m, n, network, addresses, audit, threshold, claimed: [bool x n]}
 //   PUT  /api/vault/:vid/item/:key          header x-slot-token, body = opaque string, write-once
@@ -25,7 +29,8 @@
 //   key  r/<sid>/...       the receipt token whose hash is stored at r/<sid>/auth
 //   key  .../slot<i>/...   the token of member slot i (a member can only speak for itself)
 //   key  sweep|pay/<id>/cancel   refused: cancel is written as sweep/<id>/slot<i>/cancel
-//   key  keys/...          the creator's token (slot 0) only: sealed copies of the vault key
+//   key  keys/...          the creator's token (slot 0) only: sealed copies of the vault key. In an adopted
+//                          vault, only keys/slot<i>/... and only by slot i (no member is the creator there).
 //   any other key          any member token
 import crypto from "node:crypto";
 import fs from "node:fs";
@@ -139,14 +144,41 @@ export function createRelay({ dataDir, now = () => Date.now(), verifyMember } = 
     }
     const slot = slotOf(vault, token);
     if (slot < 0) return false;
-    // Sealed copies of the vault key are the creator's (slot 0) to publish; nobody else may get there first.
-    if (key.startsWith("keys/") && slot !== 0) return false;
     const named = SLOT_SEGMENT.exec(key);
+    // Sealed copies of the vault key are the creator's (slot 0) to publish; nobody else may get there first.
+    // An adopted vault has no creator here: each copy names the member who sent it.
+    if (key.startsWith("keys/") && (vault.adopted ? !named : slot !== 0)) return false;
     return !named || Number(named[1]) === slot;
+  }
+
+  /** The id an adopted vault has here: a hash of its whole description (the client computes the same). */
+  function adoptedId(d) {
+    return sha256Hex(JSON.stringify(["outruna-vault-relay-adopt-v1", d.vault, d.network, d.m, d.n, d.addresses, d.audit, d.threshold]));
+  }
+
+  function adopt(body, client) {
+    if (!allow(client, "create", LIMITS.createPerHour, 3600_000)) return [429, { error: "rate limited" }];
+    if (typeof body?.vault !== "string" || !HEX64.test(body.vault)) return [400, { error: "invalid vault" }];
+    const checked = validVault(body);
+    if (Array.isArray(checked)) return checked;
+    const vid = adoptedId({ vault: body.vault, ...checked });
+    const existing = load(vid);
+    if (existing && !expired(existing)) return [200, { vid, existing: true }];
+    save({ vid, adopted: true, vault: body.vault, ...checked, tokenHashes: Array(checked.n).fill(null), createdAt: now(), touchedAt: now(), items: {}, bytes: 0 });
+    return [200, { vid }];
   }
 
   function create(body, client) {
     if (!allow(client, "create", LIMITS.createPerHour, 3600_000)) return [429, { error: "rate limited" }];
+    const checked = validVault(body);
+    if (Array.isArray(checked)) return checked;
+    const vid = crypto.randomBytes(32).toString("hex");
+    save({ vid, ...checked, tokenHashes: Array(checked.n).fill(null), createdAt: now(), touchedAt: now(), items: {}, bytes: 0 });
+    return [200, { vid }];
+  }
+
+  /** The description shared by create and adopt, checked; or an error response (an array). */
+  function validVault(body) {
     const { m, n, network, addresses } = body ?? {};
     // Optional: the vault carries an audit key (docs section 15.2). The relay only records the flag so
     // members know to derive the key; it holds no key and the flag grants nothing.
@@ -170,10 +202,7 @@ export function createRelay({ dataDir, now = () => Date.now(), verifyMember } = 
     for (const address of addresses) {
       try { verifyMember(address, "item", "check", "00".repeat(32), "00".repeat(32)); } catch { return [400, { error: "invalid member address" }]; }
     }
-    const vid = crypto.randomBytes(32).toString("hex");
-    const vault = { vid, m, n, network, addresses, audit, threshold, tokenHashes: Array(n).fill(null), createdAt: now(), touchedAt: now(), items: {}, bytes: 0 };
-    save(vault);
-    return [200, { vid }];
+    return { m, n, network, addresses, audit, threshold };
   }
 
   function claim(vid, body, client) {
@@ -244,6 +273,11 @@ export function createRelay({ dataDir, now = () => Date.now(), verifyMember } = 
       try { body = JSON.parse(bodyText); } catch { return [400, { error: "invalid json" }]; }
       return create(body, client);
     }
+    if (method === "POST" && parts.length === 3 && parts[2] === "adopt") {
+      let body;
+      try { body = JSON.parse(bodyText); } catch { return [400, { error: "invalid json" }]; }
+      return adopt(body, client);
+    }
     const vid = parts[2];
     if (method === "POST" && parts[3] === "claim" && parts.length === 4) {
       let body;
@@ -253,7 +287,7 @@ export function createRelay({ dataDir, now = () => Date.now(), verifyMember } = 
     if (method === "GET" && parts[3] === "meta" && parts.length === 4) {
       return read(vid, client, (v) => [
         200,
-        { m: v.m, n: v.n, network: v.network, addresses: v.addresses, audit: v.audit === true, threshold: v.threshold === true, claimed: v.tokenHashes.map((h) => h !== null), createdAt: v.createdAt },
+        { m: v.m, n: v.n, network: v.network, addresses: v.addresses, audit: v.audit === true, threshold: v.threshold === true, claimed: v.tokenHashes.map((h) => h !== null), createdAt: v.createdAt, ...(v.adopted ? { adoptedFrom: v.vault } : {}) },
       ]);
     }
     if (parts[3] === "item" && parts.length >= 5) {

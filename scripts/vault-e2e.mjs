@@ -14,7 +14,7 @@ LIMITS.writesPerMinute = 1e9; LIMITS.readsPerMinute = 1e9; LIMITS.createPerHour 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const out = fs.mkdtempSync(path.join(os.tmpdir(), "vault-e2e-"));
 await build({
-  entryPoints: { flow: path.join(here, "../src/lib/vault/flow.ts"), relay: path.join(here, "../src/lib/vault/relay.ts"), crypto: path.join(here, "../src/lib/vault/crypto.ts"), membership: path.join(here, "../src/lib/vault/membership.ts"), audit: path.join(here, "../src/lib/vault/audit.ts"), backup: path.join(here, "../src/lib/vault/backup.ts"), dkg: path.join(here, "../src/lib/vault/dkg.ts"), ootleBoard: path.join(here, "../src/lib/vault/ootleBoard.ts"), ootleChain: path.join(here, "../src/lib/vault/ootleChain.ts"), definition: path.join(here, "../src/lib/vault/definition.ts") },
+  entryPoints: { flow: path.join(here, "../src/lib/vault/flow.ts"), relay: path.join(here, "../src/lib/vault/relay.ts"), crypto: path.join(here, "../src/lib/vault/crypto.ts"), membership: path.join(here, "../src/lib/vault/membership.ts"), audit: path.join(here, "../src/lib/vault/audit.ts"), backup: path.join(here, "../src/lib/vault/backup.ts"), dkg: path.join(here, "../src/lib/vault/dkg.ts"), ootleBoard: path.join(here, "../src/lib/vault/ootleBoard.ts"), ootleChain: path.join(here, "../src/lib/vault/ootleChain.ts"), definition: path.join(here, "../src/lib/vault/definition.ts"), move: path.join(here, "../src/lib/vault/move.ts"), kit: path.join(here, "../src/lib/vault/kit.ts"), shares: path.join(here, "../src/lib/vault/shares.ts") },
   outdir: out, bundle: true, format: "esm", platform: "node", logLevel: "error", external: ["@chironbuilder/tari-l1-wasm", "@chironbuilder/ootle-sdk"],
 });
 const imp = (n) => import(pathToFileURL(path.join(out, `${n}.js`)).href);
@@ -27,6 +27,10 @@ const B = await imp("backup");
 const D = await imp("dkg");
 const OB = await imp("ootleBoard");
 const DEF = await imp("definition");
+// Each simulated browser has its own storage; swap it in before acting as that member.
+const memoryStorage = () => { const m = new Map(); return { getItem: (k) => m.get(k) ?? null, setItem: (k, v) => m.set(k, String(v)), removeItem: (k) => m.delete(k) }; };
+globalThis.localStorage = memoryStorage();
+const MV = await imp("move"), KIT = await imp("kit"), SH = await imp("shares");
 
 // An in-memory stand-in for the VaultBoard contract (contracts/vault-board), with its rules: a binding needs the
 // member's L1 "bind" signature for this board, slot and generation; only bound keys write; a key that names a slot
@@ -78,7 +82,14 @@ function fakeBoard() {
       if (failAfterPut) throw new Error("timed out (but the write landed)");
     },
   });
-  return { entries, used, board, lie, setup, handle, bindings };
+  const api = { entries, used, board, lie, setup, bindings, down: false };
+  // `down`: Ootle cannot be reached; every call through any handle fails.
+  api.handle = (writer, opts) => {
+    const h = handle(writer, opts);
+    const guard = (f) => async (...a) => { if (api.down) throw new Error("Ootle cannot be reached"); return f(...a); };
+    return { writer: h.writer, state: guard(h.state), entry: guard(h.entry), bind: guard(h.bind), put: guard(h.put) };
+  };
+  return api;
 }
 // The real contract on Ootle Esmeralda (LIVE_BOARD=<publisher.json>): the publisher creates the board and funds one
 // fresh Ootle account per member. Their seeds are written next to publisher.json so leftover tTARI can be swept back.
@@ -528,6 +539,120 @@ try {
       let refusedRandom = "";
       try { await rebuild(wasm.WasmDkg.fromSeed(p2, 2, 3, 2, def2), { ...g2.members[1].params, wallet: p2, relay: r2, seeded: true }); } catch (e) { refusedRandom = String(e.message ?? e); }
       check("seeded: a vault made with random shares is not rebuilt from the seed", /recovery phrase/.test(refusedRandom), refusedRandom.slice(0, 70));
+    }
+
+    // Ootle goes down: the vault moves to the relay and keeps working. Nothing is generated again: each member
+    // brings what it holds (this browser's copy of the board, its recovery kit, or a backup file).
+    {
+      const board = fakeBoard();
+      const g = await formThresholdGroup(2, 3, { board, audit: true });
+      const as = (i) => { globalThis.localStorage = g.members[i].storage; };
+      for (const mem of g.members) { mem.storage = memoryStorage(); globalThis.localStorage = mem.storage; await SH.saveShare(mem.wallet, 0, g.vid, mem.signer.exportSecretKeyHex()); }
+      // On the board: deposit A, a payment from it with change, then deposit B.
+      const funder = new wasm.WasmWallet("esmeralda");
+      const fund = async (micro) => { const d = JSON.parse(funder.createVaultInput(g.setup.record, micro)); return flow.postDeposit(g.members[0].relay, "", { outputJson: d.outputJson, inputMaskHex: d.inputMaskHex, valueMicro: String(micro), fundedAt: Date.now() }); };
+      const depA = await fund(5_000_000n);
+      const ctxs = new Map(g.members.map((mem) => [mem.myIndex, ctxFor(g, mem, 2, 3)]));
+      const rcp = new wasm.WasmWallet("esmeralda");
+      const quorum = [g.members[0].myIndex, g.members[1].myIndex];
+      const { sid, link } = await flow.createSweep(ctxs.get(quorum[0]), { deposit: depA, recipient: rcp.getAddress().toBase58(), amountMicro: 2_000_000n, feeMicro: 1000n, quorum });
+      let v, conf = false;
+      for (let r = 0; r < 40; r++) {
+        for (const idx of quorum) v = await flow.advanceSweep(ctxs.get(idx), sid, { join: true, approve: true, assemble: true, publish: idx === quorum[0] });
+        if (!conf) { const { request } = await flow.readPaymentRequest(g.members[0].relay, link); if (request) { await flow.confirmPayment(g.members[0].relay, link, request, (a, b, c, d) => rcp.confirmVaultRecipient(a, b, c, d)); conf = true; } }
+        if (v.phase === "published") break;
+      }
+      check("move: the payment before the outage is published", v.phase === "published", v.phase);
+      console.log("    final tx input keys:", Object.keys(JSON.parse(v.finalTx).body.inputs[0] ?? {}).join(","), "| deposit output keys:", Object.keys(JSON.parse(depA.outputJson)).join(","));
+      const depB = await fund(3_000_000n);
+      const book = await flow.readBook(ctxs.get(quorum[0]));
+      const unspent = flow.unusedDeposits(book, (x) => x.phase === "published");
+      check("move: before the outage the board shows the change and deposit B unspent", unspent.length === 2 && unspent.some((d) => d.id === depB.id) && unspent.some((d) => d.id === `chg-${sid}`), unspent.map((d) => d.id).join(","));
+      // What each browser kept. Member 0 read the board (its cache has every entry). Member 1 has only an old
+      // backup file (made before the payment, so it lists deposit A as if unspent). Member 2 is gone.
+      const cache0 = new Map([[board.board, board.entries.map((e) => ({ ...e }))]]);
+      const memCache = (store) => ({ async load(b) { return [...(store.get(b) ?? [])]; }, async append() {} });
+      const backup1 = { vid: g.vid, network: "esmeralda", m: 2, n: 3, slot: 1, label: "v", me: "m1", createdAt: 1, sealingKey: g.vaultKey, record: g.setup.record, deposits: [depA], share: g.members[1].signer.exportSecretKeyHex(), backend: "ootle", board: "component_" + board.board, addresses: g.addresses, audit: true, members: g.setup.members };
+      const stored = (i) => ({ vid: g.vid, label: "v", network: "esmeralda", m: 2, n: 3, slot: i, me: `m${i}`, createdAt: 1, threshold: true, backend: "ootle", board: board.board });
+      board.down = true; // nothing reaches the board from here on
+      await expectThrow("move: the board is really unreachable now", () => g.members[0].relay.refresh());
+      const desc = { m: 2, n: 3, network: "esmeralda", addresses: g.addresses, audit: true, threshold: true };
+      as(0);
+      const off0 = await MV.offlineBoard(wasm, stored(0), desc, 38, memCache(cache0));
+      check("move: this browser's copy of the board opens without Ootle", !!off0 && off0.state === null);
+      const key0 = await C.importSecretKey(g.vaultKey);
+      await expectThrow("move: the offline board refuses writes", () => off0.put("dep/0123456789abcdef", "", { x: 1 }, key0));
+      const r0 = await MV.moveVaultToRelay({ wasm, stored: stored(0), wallet: g.members[0].wallet, base, board: off0 });
+      check("move: member 0 moves from its copy of the board", r0.vault.relayId && !r0.vault.backend && r0.sources.includes("deposits: the board"), r0.sources.join("; "));
+      as(1);
+      const r1 = await MV.moveVaultToRelay({ wasm, stored: stored(1), wallet: g.members[1].wallet, base, board: null, backup: backup1 });
+      check("move: member 1 moves from its backup file alone, to the same place", r1.vault.relayId === r0.vault.relayId, r1.sources.join("; "));
+      // Both open the moved vault and pay from the change, without member 2.
+      const open = async (i, r) => {
+        as(i);
+        const mem = g.members[i];
+        const token = await M.claimMySlot(base, r.vault.relayId, i, mem.wallet);
+        const relay = new VaultRelay(base, g.vid, null, r.vault.relayId);
+        const st = await MV.readMovedVault({ wasm, wallet: mem.wallet, relay, token, vid: g.vid, network: "esmeralda", slot: i, kit: await KIT.loadKit(mem.wallet, g.vid), sealingKey: null, sendKeys: true });
+        if (st.state !== "ready") return null;
+        const signer = wasm.WasmVaultSigner.fromSecretKeyHex("esmeralda", await SH.loadShare(mem.wallet, g.vid));
+        const myIndex = flow.bindSigner(signer, st.setup, st.audit?.secretHex);
+        return { wasm, relay, vid: g.vid, network: "esmeralda", m: 2, n: 3, slot: i, token, signer, setup: st.setup, myIndex, audit: st.audit, tipHeight: async () => 10, submit: async () => ({ accepted: true, result: "ACCEPTED" }) };
+      };
+      const c0 = await open(0, r0), c1 = await open(1, r1);
+      check("move: both members open the moved vault with the same setup", !!c0 && !!c1 && c0.setup.record === g.setup.record && c1.setup.record === g.setup.record);
+      const moved = await flow.readBook(c0);
+      const ids = moved.deposits.map((d) => d.id).sort();
+      check("move: the relay has deposit B and the change", ids.includes(depB.id) && ids.includes(`chg-${sid}`), ids.join(","));
+      const chg = moved.deposits.find((d) => d.id === `chg-${sid}`);
+      const rcp2 = new wasm.WasmWallet("esmeralda");
+      const q2 = [c0.myIndex, c1.myIndex].sort((a, b) => a - b);
+      const lead = c0.myIndex === q2[0] ? c0 : c1;
+      const pay = await flow.createSweep(lead, { deposit: chg, recipient: rcp2.getAddress().toBase58(), amountMicro: 1_000_000n, feeMicro: 1000n, quorum: q2 });
+      let v2, conf2 = false;
+      for (let r = 0; r < 40; r++) {
+        for (const c of [c0, c1]) v2 = await flow.advanceSweep(c, pay.sid, { join: true, approve: true, assemble: true, publish: c === lead });
+        if (!conf2) { const { request } = await flow.readPaymentRequest(c0.relay, pay.link); if (request) { await flow.confirmPayment(c0.relay, pay.link, request, (a, b, c, d) => rcp2.confirmVaultRecipient(a, b, c, d)); conf2 = true; } }
+        if (v2.phase === "published") break;
+      }
+      check("move: two members pay from the change on the relay, the third absent", v2.phase === "published", v2.phase);
+      if (v2.finalTx) wasm.WasmVaultAssembler.validateFinal(g.setup.record, v2.finalTx, 10n);
+      // Member 2 comes back with nothing but its seed: it gets the vault key and the setup from the others.
+      const phrase2 = wasm.WasmWallet.fromBackupHex(g.members[2].wallet.getBackupHex(), "esmeralda");
+      globalThis.localStorage = memoryStorage();
+      const tok2 = await M.claimMySlot(base, r0.vault.relayId, 2, phrase2);
+      const rel2 = new VaultRelay(base, g.vid, null, r0.vault.relayId);
+      const st2 = await MV.readMovedVault({ wasm, wallet: phrase2, relay: rel2, token: tok2, vid: g.vid, network: "esmeralda", slot: 2, kit: null, sealingKey: null, sendKeys: false });
+      check("move: a member with only its seed gets the vault key and setup from the others", st2.state === "ready" && st2.sealingKey === g.vaultKey && st2.setup.record === g.setup.record);
+      // Attacks: a member posting a different setup, or a wrong vault key, stops the vault rather than misleading it.
+      {
+        // A separate mailbox for the same members, where member 2 posts a changed setup before anyone else.
+        const R = await imp("relay");
+        const otherVid = C.randomHex(32);
+        const rid = await R.adoptRelayVault(base, { vault: otherVid, ...desc });
+        const toks = await Promise.all(g.members.map((mem) => M.claimMySlot(base, rid, mem.slot, mem.wallet)));
+        const rel = (i) => new VaultRelay(base, otherVid, null, rid);
+        const r2 = rel(2); r2.setKey(key0);
+        await r2.put("moved/slot2/setup", toks[2], { record: g.setup.record.replace('"threshold":2', '"threshold":3'), members: g.setup.members });
+        const kit0 = { sealingKey: g.vaultKey, addresses: g.addresses, audit: true, threshold: true, setup: { record: g.setup.record, members: g.setup.members }, deposits: [] };
+        let stopped = "";
+        try { await MV.readMovedVault({ wasm, wallet: g.members[0].wallet, relay: rel(0), token: toks[0], vid: otherVid, network: "esmeralda", slot: 0, kit: kit0, sealingKey: g.vaultKey, sendKeys: false }); } catch (e) { stopped = `${e.message} ${JSON.stringify(e.slots)}`; }
+        check("move: a member posting a different setup is named and the vault stops", /different setups/.test(stopped) && /\[2\]/.test(stopped), stopped.slice(0, 90));
+        // a member sending a wrong vault key: the member who lost it refuses it (it does not match the audit key)
+        const r1 = rel(1);
+        await M.sendVaultKeyCopies(wasm, r1, toks[1], g.addresses, 1, C.newSecretKey());
+        let refusedKey = "";
+        try {
+          const st = await MV.readMovedVault({ wasm, wallet: g.members[0].wallet, relay: rel(0), token: toks[0], vid: otherVid, network: "esmeralda", slot: 0, kit: { ...kit0, sealingKey: "" }, sealingKey: null, sendKeys: false });
+          refusedKey = st.state;
+        } catch (e) { refusedKey = `${e.message} ${JSON.stringify(e.slots)}`; }
+        check("move: a wrong vault key from another member is refused and its sender named", /different keys/.test(refusedKey) && /\[1\]/.test(refusedKey), refusedKey.slice(0, 90));
+      }
+      // a squatter who adopts the same vault id with its own members lands somewhere else
+      const R = await imp("relay");
+      const squatId = await R.adoptRelayVault(base, { vault: g.vid, ...desc, addresses: [g.addresses[0], g.addresses[1], addressOf(new wasm.WasmWallet("esmeralda"))] });
+      check("move: the same vault id with other members is another mailbox", squatId !== r0.vault.relayId);
+      globalThis.localStorage = memoryStorage();
     }
 
     // A reload at every step of key setup does not break the vault.

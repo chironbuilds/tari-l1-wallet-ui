@@ -586,11 +586,11 @@ Nothing here should weaken what is built. In particular, replacing commit-then-r
 |---|---|---|---|
 | Signing key | Signing | Yes (derived from the seed and the vault id) | Recomputed |
 | Vault id | Finding the vault on the relay | No | The invite link; this browser |
-| Sealing key `K` | Reading relay items | Only through the relay's wrapped copy | The relay |
-| Policy record | Binding to a slot | No | The relay; the keys, m and n are also in the script on chain |
-| Deposit records (output and blinding factor) | Spending | No, except in an audit vault, where the blinding factor derives from the audit key and the output | The relay only |
+| Sealing key `K` | Reading relay items | Only through the mailbox's wrapped copy | The mailbox; this browser's recovery kit; the backup file; other members (19.6) |
+| Policy record | Binding to a slot | No | The mailbox; the recovery kit; the backup file; the keys, m and n are also in the script on chain |
+| Deposit records (output and blinding factor) | Spending | No, except in an audit vault, where the blinding factor derives from the audit key and the output | The mailbox; the recovery kit; the backup file |
 
-The deposit records are the gap: if the relay is lost, a deposit whose blinding factor nobody kept cannot be spent. This is open item 4 of section 11.
+The deposit records were the gap: if the mailbox is lost, a deposit whose blinding factor nobody kept cannot be spent. Every member's browser now keeps them in its recovery kit and the backup carries them, and a vault whose mailbox is lost moves to another one with them (19.6). A threshold vault always has an audit key, so its outputs could also be found on the chain again; that scan is not built.
 
 ### 17.2 What is built: an encrypted backup file
 
@@ -649,7 +649,7 @@ The relay needs no new endpoint. A vault is created with `threshold: true` (a fl
 
 Each member refuses to continue unless all n `done` signatures verify against the listed addresses and cover the same key; a member whose signature differs from the first is named. A relay that fed different members different packages would produce different keys and be caught here, and it cannot read a share. The finished policy record is rebuilt by anyone from these items, so it also works after a reload.
 
-In the wallet, "Vault type" at creation chooses between multisig and threshold, with the trade-offs written next to it. A threshold member's share is saved in the browser sealed under a seed-derived key the moment it exists. The vault stays closed to deposits until the member has downloaded a backup, and the backup file carries the share (encrypted under the seed-derived backup key); restoring the file puts the share back.
+In the wallet, "Vault type" at creation chooses between multisig and threshold, with the trade-offs written next to it. A threshold vault always has an audit key (15.2): every deposit's and change's blinding factor then derives from a key the members hold, which is what lets them find the vault's outputs on the chain again (19.6). A threshold member's share is saved in the browser sealed under a seed-derived key the moment it exists. The vault stays closed to deposits until the member has downloaded a backup, and the backup file carries the share (encrypted under the seed-derived backup key); restoring the file puts the share back.
 
 ### 18.5 What was tested, and what is not
 
@@ -665,7 +665,7 @@ In the wallet, "Vault type" at creation chooses between multisig and threshold, 
 Not built or not tested:
 
 - **Naming a cheater in a failed setup** depends on the library: a bad share is named (`Invalid secret share (member N)`), but a member who simply never posts is only seen as missing, with no timeout built.
-- **Losing a share.** Without the saved browser copy and the backup file, that member is out of the vault. If fewer than m members still hold shares, the funds are unrecoverable. A threshold vault on an Ootle board can opt in at creation to shares that are rebuilt from the seed instead (19.6).
+- **Losing a share.** Without the saved browser copy and the backup file, that member is out of the vault. If fewer than m members still hold shares, the funds are unrecoverable. A threshold vault on an Ootle board can opt in at creation to shares that are rebuilt from the seed instead (19.5).
 - **Not tested** in a browser (none of the new screens), against a node, or by anyone outside. The glue around the key generation (message handling, the encryption of round 2 packages, the confirmations) has had no outside review.
 
 ## 19. Ootle board: the relay replaced by a contract (built; published on Esmeralda)
@@ -728,7 +728,7 @@ The client does not take the contract's or the indexer's word for anything it ca
 - In the browser, on Esmeralda: a wallet created a 2-of-3 threshold vault with an audit key on a new board (about 55 seconds), two scripted members joined from the invite link, and key setup finished in about 160 seconds with the browser showing the vault ready. After a reload the vault opened again from the list, opening the wallet's Ootle account by itself.
 - **Not tested:** deposits and payments from the browser screens on a board vault (the scripted run above covers the protocol). Mainnet (not published there).
 
-### 19.6 Shares rebuilt from the recovery phrase (opt in; threshold vaults on a board)
+### 19.5 Shares rebuilt from the recovery phrase (opt in; threshold vaults on a board)
 
 A threshold share normally comes from random numbers, so without this browser's copy or the backup file it is gone. A threshold vault on an Ootle board can instead be created with "Let members rebuild their share from their recovery phrase". It is off by default, recorded in the board's description (`seedShares`), and cannot be changed later.
 
@@ -739,10 +739,23 @@ A threshold share normally comes from random numbers, so without this browser's 
 - **The trade-off.** A member's recovery phrase alone is then enough to get their share, as for a multisig vault's key. Without the option, the share also needs the browser or the backup file. Either way one member cannot spend alone.
 - **Tested.** Rust: the same wallet and definition reproduce the round 1 package exactly; another definition, slot, threshold or wallet gives another; a share is rebuilt for every member of 2-of-3 and 3-of-5 vaults and equals the original, with the same group key; a swapped package is refused and its sender named; a fake vault reusing the id gets a different contribution and different values. Leaving the definition out of the derivation fails two of these tests. End to end with an in-memory board: a member with only the recovery phrase, on a new Ootle key, rebuilds the share without writing anything, and the share signs a payment that is published; another definition and a vault made with random shares are both refused. **Not tested** in a browser or live on Esmeralda.
 
-### 19.5 Open problems
+### 19.6 When Ootle is down: moving a vault to the relay
 
-- Moving a vault to a new board is possible by design (19.1) but has no screen yet: members would need a new invite link.
+The vault's funds are outputs on the L1 chain. The board only carries the members' messages, so losing it (an Ootle outage, a test network reset, every indexer gone) must not lose the vault. A member whose board cannot be opened gets "Move this vault to the relay" (move.ts). Nothing about the vault changes: not its id, not a key, not an output on chain. Only the mailbox does.
+
+- **Same place, no new link.** The relay adopts an existing vault (`POST /api/vault/adopt`) under an id that is the SHA-256 of its whole description: vault id, network, m, n, member addresses in order, audit and threshold flags. Every member who moves computes the same id and the wallet checks the relay's answer against it. Someone who adopts the same vault id with other members, another threshold or other flags gets a different mailbox, so the place cannot be squatted. The relay checks the member addresses as for a new vault, and slots are claimed with the members' address signatures as usual.
+- **Recovery kit.** While a vault is open, each browser keeps a sealed copy (under a seed-derived key) of the vault key, the member addresses, the setup as this wallet checked it when the vault became ready (the policy record and who holds which place) and the deposit records that are unspent. The backup file now carries the addresses and the setup too. Restoring a backup also restores the kit.
+- **What a member brings.** The vault key, the setup and the deposits, from the kit, the backup file, or this browser's copy of the board (the entries it read before, served read-only from its cache; nothing is fetched or written). Deposits from all three are merged. From the board's history only deposits that no published payment spent are taken; a payment still in progress does not carry over, so its deposit does.
+- **No new setup.** A threshold vault exists so that m members are enough; rebuilding the policy record on the relay would need all n. So each member uses its own checked copy of the setup. Each posts it (`moved/slot<i>/setup`); if any two differ, every member's vault stops and names who differs. The signer checks the record again when it is bound, including that this member's key holds this member's place, and the vault key must give the record's audit key.
+- **A member with nothing left.** Members who moved send copies of the vault key, each in its own name (`keys/slot<from>/to-<to>`, writable only by `from` in an adopted vault; creator-style copies are refused there). A member with only its seed takes the vault key and the setup the others posted: the copies must agree, and a key that does not give the setup's audit key is refused with its sender named. A threshold member still needs its share (browser, backup, or 19.5).
+- **Tested** (end to end with an in-memory board and the real relay): a 2-of-3 threshold vault with an audit key pays with change on the board, gets a second deposit, then the board stops answering. Member 0 moves from its browser's copy of the board alone; member 1 from an old backup file alone; both arrive at the same mailbox, open it with the same setup, and pay from the change without member 2. Member 2 then returns with only its seed and gets the vault key and setup from the others. A member posting a changed setup is named and stops the vault; a wrong vault key from another member is refused and its sender named; the same vault id with another member list lands in another mailbox; the offline board refuses writes. Relay: the adopted id, idempotence, refusals, and key copies only in the sender's own name.
+- **Limits.** Deposits are merged from every member's records, so a deposit that an old backup still lists, but that was spent on the board, appears unspent on the relay; a payment from it is refused by the node (no funds at risk), but the balance shown is too high until then. Proving such spends to the other members (each published payment's final transaction is signed by m members, so one member cannot forge it) is the planned fix. Finding deposits on the chain with the audit key, for a member whose records are all lost, is not built either. Not tested in a browser or with a real outage.
+
+### 19.7 Open problems
+
+- Moving back from the relay to a (new) board has no screen yet.
 - A new device reads the whole board. A checkpoint (a member-signed summary of what came before) would make that faster for vaults with long histories.
+- Repairing a lost threshold share with the help of m members (the FROST library's repairable threshold scheme) works without any board, but is not built.
 
 ## Appendix A. Relay protocol
 

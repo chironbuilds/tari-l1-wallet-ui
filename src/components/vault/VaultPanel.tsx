@@ -15,7 +15,12 @@ import { ReceiptPage } from "./ReceiptPage";
 import { AuditLedger, decodeAuditPackage, type AuditPackage } from "./AuditLedger";
 import { openBackup } from "../../lib/vault/backup";
 import { saveShare } from "../../lib/vault/shares";
-import { boardMetaText, parseBoardMeta } from "../../lib/vault/runtime";
+import { boardMetaText, openBoard, parseBoardMeta } from "../../lib/vault/runtime";
+import { moveVaultToRelay, offlineBoard } from "../../lib/vault/move";
+import { loadKit, saveKit } from "../../lib/vault/kit";
+import { browserEntryCache } from "../../lib/vault/boardCache";
+import type { BackupContent } from "../../lib/vault/backup";
+import type { OotleVaultRelay } from "../../lib/vault/ootleBoard";
 import { L1_NETWORK_BYTE, VAULT_BOARD_TEMPLATE, createBoard, readBoard } from "../../lib/vault/ootleChain";
 import { indexerUrlFor, toOotleNetwork, type NetworkName } from "@chironbuilder/ootle-sdk";
 
@@ -57,7 +62,7 @@ export function VaultPanel({ initialLink }: { initialLink?: VaultLink | null }) 
   if (view.k === "open") {
     const vault = vaults.find((v) => v.vid === view.vid);
     if (!vault) return <List vaults={vaults} setView={setView} refresh={refresh} />;
-    return <Unlock vault={vault} onBack={() => setView({ k: "list" })} openSid={view.sid} />;
+    return <Unlock vault={vault} onBack={() => setView({ k: "list" })} openSid={view.sid} onMoved={refresh} />;
   }
   return <List vaults={vaults} setView={setView} refresh={refresh} />;
 }
@@ -73,9 +78,17 @@ function List({ vaults, setView, refresh }: { vaults: StoredVault[]; setView: (v
     try {
       if (file.size > 4 * 1024 * 1024) throw new Error("That file is too large to be a backup.");
       const b = await openBackup(wallet, await file.text());
-      const stored: StoredVault = { vid: b.vid, label: b.label, network: b.network, m: b.m, n: b.n, slot: b.slot, me: b.me, createdAt: b.createdAt, ...(b.share ? { threshold: true, backedUp: true } : {}), ...(b.backend === "ootle" && b.board ? { backend: "ootle" as const, board: b.board } : {}) };
+      const stored: StoredVault = {
+        vid: b.vid, label: b.label, network: b.network, m: b.m, n: b.n, slot: b.slot, me: b.me, createdAt: b.createdAt,
+        ...(b.share ? { threshold: true, backedUp: true } : {}),
+        ...(b.relayId ? { relayId: b.relayId, ...(b.movedFrom ? { movedFrom: b.movedFrom } : {}) } : b.backend === "ootle" && b.board ? { backend: "ootle" as const, board: b.board } : {}),
+      };
       // A threshold member's share cannot be recomputed from the seed; the backup is where it comes back from.
       if (b.share) await saveShare(wallet, 0, b.vid, b.share);
+      // The recovery kit, so the vault can move off its board later even if that board is gone by then.
+      if (b.sealingKey && b.addresses && b.record && b.members && !(await loadKit(wallet, b.vid))) {
+        await saveKit(wallet, b.vid, { sealingKey: b.sealingKey, addresses: b.addresses, audit: !!b.audit, threshold: !!b.share, setup: { record: b.record, members: b.members }, deposits: b.deposits });
+      }
       saveVault(stored);
       const entry = await unlockVault(stored, wallet, l2.identity ? { account: l2.identity.account } : null);
       if (!entry.relay.hasKey && b.sealingKey) entry.relay.setKey(await importSecretKey(b.sealingKey));
@@ -199,6 +212,9 @@ function Create({ onDone, onBack }: { onDone: (vid: string) => void; onBack: () 
   const [audit, setAudit] = useState(false);
   const [seedShares, setSeedShares] = useState(false);
   const [kind, setKind] = useState<"multisig" | "threshold">("multisig");
+  // A threshold vault always has an audit key. Every deposit's and change's blinding factor then derives
+  // from it, so members can rebuild the vault's records from the chain if the relay or board is lost.
+  const withAudit = audit || kind === "threshold";
   const [carrier, setCarrier] = useState<"relay" | "ootle">("relay");
   const boardTemplate = VAULT_BOARD_TEMPLATE[NETWORK_FOR_VAULTS] ?? "";
   const l2 = useOotleIdentity(carrier === "ootle");
@@ -227,6 +243,7 @@ function Create({ onDone, onBack }: { onDone: (vid: string) => void; onBack: () 
     try {
       const addresses = [myAddress, ...list];
       const vaultKey = newSecretKey();
+      const audit = withAudit;
       let vid: string;
       if (carrier === "ootle") {
         // The board is created by this wallet's Ootle account, which pays the fee. The vault id is the vault's own
@@ -330,12 +347,14 @@ function Create({ onDone, onBack }: { onDone: (vid: string) => void; onBack: () 
         <Segmented value={String(m)} onChange={(v) => setM(Number(v))} options={mChoices.map((x) => ({ value: String(x), label: String(x) }))} />
       </Field>
       <label className="flex items-start gap-2.5 text-sm text-[var(--tari-text)]">
-        <input type="checkbox" className="mt-1" checked={audit} onChange={(e) => setAudit(e.target.checked)} />
+        <input type="checkbox" className="mt-1" checked={withAudit} disabled={kind === "threshold"} onChange={(e) => setAudit(e.target.checked)} />
         <span>
-          Make amounts auditable
+          Make amounts auditable{kind === "threshold" ? " (always on for a threshold vault)" : ""}
           <span className="block text-xs text-zinc-500">
             Adds an audit key that all members share. Whoever holds it can read every amount that enters or leaves this vault, and nothing
             else: not who was paid, and it cannot spend. It cannot be added or removed later.
+            {kind === "threshold" &&
+              " A threshold vault always has one: it lets members find the vault's deposits on the chain again if the relay or board is lost. It stays among the members unless one of them shares it."}
           </span>
         </span>
       </label>
@@ -477,7 +496,7 @@ function useOotleIdentity(needed: boolean) {
   return l2;
 }
 
-function Unlock({ vault, onBack, openSid }: { vault: StoredVault; onBack: () => void; openSid?: string }) {
+function Unlock({ vault, onBack, openSid, onMoved }: { vault: StoredVault; onBack: () => void; openSid?: string; onMoved: () => void }) {
   const { wallet } = useStore();
   const onOotle = vault.backend === "ootle";
   const l2 = useOotleIdentity(onOotle);
@@ -505,7 +524,80 @@ function Unlock({ vault, onBack, openSid }: { vault: StoredVault; onBack: () => 
     <div className="space-y-4">
       <BackTitle onBack={onBack} title={vault.label} />
       {error ? <Note tone="warn">{error}</Note> : <Note>{onOotle && !l2.identity ? "Opening your Ootle account…" : "Opening the vault with your wallet…"}</Note>}
+      {onOotle && (error || l2.error) && <MoveCard vault={vault} onMoved={() => { setError(null); onMoved(); }} />}
     </div>
+  );
+}
+
+/**
+ * When a vault's Ootle board cannot be used: move the vault's mailbox to the relay (move.ts). Every member does
+ * this on their own and they all arrive at the same place; nothing about the vault's keys or funds changes.
+ */
+function MoveCard({ vault, onMoved }: { vault: StoredVault; onMoved: () => void }) {
+  const { wallet, l2 } = useStore();
+  const toast = useToast();
+  const [busy, setBusy] = useState(false);
+  const [step, setStep] = useState<string | null>(null);
+  const [backup, setBackup] = useState<BackupContent | null>(null);
+
+  async function pickBackup(file: File) {
+    if (!wallet) return;
+    try {
+      if (file.size > 4 * 1024 * 1024) throw new Error("That file is too large to be a backup.");
+      const b = await openBackup(wallet, await file.text());
+      if (b.vid !== vault.vid || b.slot !== vault.slot) throw new Error("That backup is for another vault.");
+      setBackup(b);
+    } catch (e) {
+      toast({ tone: "error", title: "Could not use that backup", message: e instanceof Error ? e.message : String(e) });
+    }
+  }
+
+  async function move() {
+    if (!wallet) return;
+    setBusy(true);
+    try {
+      // The board itself if it can still be read; else this browser's copy of it.
+      let board: OotleVaultRelay | null = null;
+      if (l2.identity) {
+        setStep("Trying the board…");
+        board = await openBoard(vault, wallet, { account: l2.identity.account }).then((b) => b.relay, () => null);
+      }
+      if (!board) {
+        const kit = await loadKit(wallet, vault.vid);
+        const addresses = kit?.addresses ?? backup?.addresses;
+        if (addresses) {
+          const description = { m: vault.m, n: vault.n, network: vault.network, addresses, audit: kit ? kit.audit : !!backup?.audit, threshold: !!vault.threshold };
+          board = await offlineBoard(wasm, vault, description, L1_NETWORK_BYTE[vault.network as NetworkName] ?? -1, browserEntryCache());
+        }
+      }
+      const result = await moveVaultToRelay({ wasm, stored: vault, wallet, base: relayBase(), board, backup, onStep: setStep });
+      saveVault(result.vault);
+      toast({ tone: "success", title: "Vault moved to the relay", message: `${result.deposits} deposit record${result.deposits === 1 ? "" : "s"} put on the relay. The other members move it from their own browsers.` });
+      onMoved();
+    } catch (e) {
+      toast({ tone: "error", title: "Could not move the vault", message: e instanceof Error ? e.message : String(e) });
+    } finally {
+      setBusy(false);
+      setStep(null);
+    }
+  }
+
+  return (
+    <Card className="space-y-3 p-4">
+      <p className="text-sm font-semibold text-[var(--tari-text)]">Ootle not working? Move this vault to the relay</p>
+      <p className="text-xs text-zinc-500">
+        The vault's funds are on the main chain, not on Ootle; the board only carries the members' messages. Moving changes only that: the
+        vault, its keys and its funds stay the same. Each member moves it from their own wallet and you all arrive at the same place, so there is
+        no new link. What you bring: the vault key, its setup and its deposit records, from this browser, or from your backup file.
+      </p>
+      <label className="block text-xs text-zinc-500">
+        Backup file (needed if this browser never opened the vault after this update, or lost its data)
+        <input type="file" accept="application/json,.json" className="mt-1 block text-xs" onChange={(e) => e.target.files?.[0] && pickBackup(e.target.files[0])} />
+      </label>
+      {backup && <Note>Using the backup file from {new Date(backup.createdAt).toLocaleDateString()}.</Note>}
+      {step && <Note>{step}</Note>}
+      <Button onClick={move} disabled={busy || !wallet}>{busy ? "Moving…" : "Move to the relay"}</Button>
+    </Card>
   );
 }
 

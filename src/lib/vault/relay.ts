@@ -52,7 +52,7 @@ export interface VaultMeta {
   audit?: boolean;
   /** True for a threshold vault: its key comes from a distributed key generation (docs section 18). */
   threshold?: boolean;
-  /** Threshold vaults on an Ootle board only: each member's share can be rebuilt from their seed (docs 19.6). */
+  /** Threshold vaults on an Ootle board only: each member's share can be rebuilt from their seed (docs 19.5). */
   seedShares?: boolean;
   claimed: boolean[];
 }
@@ -68,6 +68,40 @@ export async function createRelayVault(
     body: JSON.stringify(params),
   });
   return (await json<{ vid: string }>(res)).vid;
+}
+
+/** The description of a vault the relay is asked to adopt. */
+export interface AdoptedVault {
+  vault: string;
+  m: number;
+  n: number;
+  network: string;
+  addresses: string[];
+  audit: boolean;
+  threshold: boolean;
+}
+
+/** The relay id of an adopted vault: a hash of its whole description, so every member arrives at the same one. */
+export async function adoptedRelayId(d: AdoptedVault): Promise<string> {
+  const text = JSON.stringify(["outruna-vault-relay-adopt-v1", d.vault, d.network, d.m, d.n, d.addresses, d.audit, d.threshold]);
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text));
+  return Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+/**
+ * Gives a vault that lives elsewhere (an Ootle board that cannot be reached) a mailbox on the relay. Safe to
+ * call by every member: they all arrive at the same id. The relay's answer is checked against the id
+ * computed here, so a relay cannot send members to a vault with another description.
+ */
+export async function adoptRelayVault(base: string, d: AdoptedVault): Promise<string> {
+  const res = await call(base, "/adopt", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(d) });
+  const { vid } = await json<{ vid: string }>(res);
+  if (vid !== (await adoptedRelayId(d))) throw new Error("The relay answered with the wrong vault.");
+  const meta = await readVaultMeta(base, vid);
+  if (meta.m !== d.m || meta.n !== d.n || meta.network !== d.network || JSON.stringify(meta.addresses) !== JSON.stringify(d.addresses) || !!meta.audit !== d.audit || !!meta.threshold !== d.threshold) {
+    throw new Error("The relay's copy of this vault does not match it.");
+  }
+  return vid;
 }
 
 export async function readVaultMeta(base: string, vid: string): Promise<VaultMeta> {
@@ -100,6 +134,9 @@ export class VaultRelay {
     private base: string,
     readonly vid: string,
     key: CryptoKey | null,
+    /** Where the vault lives on the relay, if not under its own id (a vault adopted from a board: see adoptRelayVault).
+     *  Only the address changes: everything is still sealed and signed for the vault id. */
+    readonly path: string = vid,
   ) {
     this.sealing = key;
   }
@@ -126,27 +163,27 @@ export class VaultRelay {
   }
 
   async meta(): Promise<VaultMeta> {
-    return readVaultMeta(this.base, this.vid);
+    return readVaultMeta(this.base, this.path);
   }
 
   // The three transport operations. Everything above them (sealing, authentication of items, ordering) is
   // the same whatever carries the messages, so a different carrier (see ootleBoard.ts) overrides only these.
   protected async transportGet(key: string): Promise<string | null> {
-    const res = await call(this.base, `/${this.vid}/item/${key}`);
+    const res = await call(this.base, `/${this.path}/item/${key}`);
     if (res.status === 404) return null;
     return (await json<{ value: string }>(res)).value;
   }
 
   /** Write once. False if the place was already taken by a different value. */
   protected async transportPut(key: string, token: string, text: string): Promise<boolean> {
-    const res = await call(this.base, `/${this.vid}/item/${key}`, { method: "PUT", headers: { "x-slot-token": token }, body: text });
+    const res = await call(this.base, `/${this.path}/item/${key}`, { method: "PUT", headers: { "x-slot-token": token }, body: text });
     if (res.status === 409) return false;
     await json(res);
     return true;
   }
 
   protected async transportList(prefix: string): Promise<{ items: Record<string, string>; times: Record<string, number> }> {
-    const res = await call(this.base, `/${this.vid}/items?prefix=${encodeURIComponent(prefix)}`);
+    const res = await call(this.base, `/${this.path}/items?prefix=${encodeURIComponent(prefix)}`);
     const body = await json<{ items: Record<string, string>; times?: Record<string, number> }>(res);
     return { items: body.items, times: body.times ?? {} };
   }

@@ -6,10 +6,10 @@ import { useToast } from "../toast";
 import { formatMicro, tariToMicro, truncMiddle } from "../../lib/format";
 import { FEATURES_AND_SCRIPTS_BYTES, broadcastBaseUrl, parseAddress, submitViaMiddleware } from "../../lib/tari";
 import {
-  changeDepositOf, createPaymentRequest, joinPayment, listDeposits, listPaymentIds, postDeposit, readPayment,
+  createPaymentRequest, joinPayment, postDeposit, readBook, unusedDeposits,
   type Deposit, type PaymentSummary, type RecipientLink, type Setup,
 } from "../../lib/vault/flow";
-import { refreshSetup, wasm, type Unlocked } from "../../lib/vault/runtime";
+import { keepKitDeposits, refreshSetup, wasm, type Unlocked } from "../../lib/vault/runtime";
 import { linkUrl } from "../../lib/vault/links";
 import { PaymentCard } from "./PaymentCard";
 import { createBackup } from "../../lib/vault/backup";
@@ -184,16 +184,11 @@ function Ready({ entry, onBack, openSid }: { entry: Unlocked; onBack: () => void
 
   usePoll(
     async () => {
-      const [d, ids] = await Promise.all([listDeposits(entry.relay), listPaymentIds(entry.relay)]);
-      const list = (await Promise.all(ids.map((id) => readPayment(ctx, id)))).filter((v): v is PaymentSummary => !!v);
-      list.sort((a, b) => b.createdAt - a.createdAt);
-      // The change of a payment the network accepted is a new deposit the vault can spend.
-      const changes = list.map((p) => (p.sweep ? changeDepositOf(ctx, p.sweep) : null)).filter((x): x is Deposit => !!x);
-      // A change record put back from a backup (dep/chg-<sid>) is the same deposit; the one computed from the
-      // payment itself wins whenever that payment is still readable.
-      const byId = new Map<string, Deposit>();
-      for (const x of [...d, ...changes]) byId.set(x.id, x);
-      setDeposits([...byId.values()]);
+      const book = await readBook(ctx);
+      // Kept in this browser's recovery kit: what a move off the board carries if the board is gone by then.
+      void keepKitDeposits(entry, unusedDeposits(book, (p) => p.phase === "published"));
+      const list = book.payments;
+      setDeposits(book.deposits);
       setPayments(list);
       setLoaded(true);
     },
@@ -280,7 +275,10 @@ function BackupCard({ entry, deposits, onSaved }: { entry: Unlocked; deposits: D
         // board, and this file has to outlive both.
         deposits,
         ...(vault.backend === "ootle" && vault.board ? { backend: "ootle" as const, board: vault.board } : {}),
+        ...(vault.relayId ? { relayId: vault.relayId, ...(vault.movedFrom ? { movedFrom: vault.movedFrom } : {}) } : {}),
         ...(vault.threshold ? { share: (await loadShare(entry.wallet, vault.vid)) ?? undefined } : {}),
+        // Enough to move the vault to a new mailbox from this file alone.
+        ...(entry.ctx ? { addresses: (await entry.relay.meta()).addresses, audit: !!entry.audit, members: entry.ctx.setup.members } : {}),
       });
       if (vault.threshold) {
         if (!(await loadShare(entry.wallet, vault.vid))) throw new Error("This wallet has no share for the vault to back up.");

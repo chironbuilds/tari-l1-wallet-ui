@@ -9,6 +9,8 @@ import { DkgError, readThresholdSetup, stepDkg, stepProof, type DkgProgress } fr
 import { loadDkgState, loadShare, removeDkgState, saveDkgState, saveShare } from "./shares";
 import { bindSigner, deriveAudit, postMyProof, postMyPub, readSetup, type AuditKeys, type Setup, type VaultCtx } from "./flow";
 import { bindMessage, claimMySlot, fetchVaultKey, publishVaultKey, sign, spendKeyOf } from "./membership";
+import { loadKit, updateKit } from "./kit";
+import { MovedVaultError, readMovedVault } from "./move";
 import { DEFAULT_RELAY, VaultRelay, readVaultMeta, type VaultMeta } from "./relay";
 import { OotleVaultRelay } from "./ootleBoard";
 import { browserEntryCache } from "./boardCache";
@@ -78,13 +80,15 @@ export async function unlockVault(stored: StoredVault, wallet: Wallet, ootle: Oo
   const old = unlocked.get(stored.vid);
   old?.signer.free();
   if (stored.backend === "ootle") return unlockBoardVault(stored, wallet, ootle);
-  const token = await claimMySlot(relayBase(), stored.vid, stored.slot, wallet);
+  // A vault moved off its board lives on the relay under an id derived from its description (move.ts).
+  const path = stored.relayId ?? stored.vid;
+  const token = await claimMySlot(relayBase(), path, stored.slot, wallet);
   // The vault's kind is fixed by the relay's record. A copy saved by an older build (or one that never knew
   // about threshold vaults) must not keep using the multisig setup, or it would wait for members who are
   // running the key generation and the vault would never finish.
   let vault = stored;
   try {
-    const meta = await readVaultMeta(relayBase(), stored.vid);
+    const meta = await readVaultMeta(relayBase(), path);
     if (meta.threshold === true && !stored.threshold) {
       vault = { ...stored, threshold: true };
       saveVault(vault);
@@ -96,13 +100,15 @@ export async function unlockVault(stored: StoredVault, wallet: Wallet, ootle: Oo
   // wallet-derived signer is a placeholder that is never bound to a policy.
   const share = vault.threshold ? await loadShare(wallet, vault.vid) : null;
   const signer = share ? wasm.WasmVaultSigner.fromSecretKeyHex(vault.network, share) : wasm.WasmVaultSigner.fromWallet(wallet, vault.vid);
-  const relay = new VaultRelay(relayBase(), vault.vid, null);
+  const relay = new VaultRelay(relayBase(), vault.vid, null, path);
   return finishUnlock(vault, wallet, token, signer, relay);
 }
 
 async function finishUnlock(vault: StoredVault, wallet: Wallet, token: string, signer: Unlocked["signer"], relay: VaultRelay): Promise<Unlocked> {
   const entry: Unlocked = { vault, token, wallet, signer, relay, audit: null, sealingKey: null, ctx: null };
-  const key = await fetchVaultKey(wallet, relay, vault.slot);
+  // The mailbox's copy first; this browser's recovery kit if the mailbox has none (a moved vault has no
+  // creator copies, and a board may be out of reach).
+  const key = (vault.relayId ? null : await fetchVaultKey(wallet, relay, vault.slot).catch(() => null)) ?? (await loadKit(wallet, vault.vid))?.sealingKey ?? null;
   if (key) {
     relay.setKey(await importSecretKey(key));
     entry.sealingKey = key;
@@ -180,6 +186,7 @@ export { wasm };
 /** Reads the group; once complete, verifies every proof and binds the signer exactly once. */
 export async function refreshSetup(entry: Unlocked): Promise<Setup> {
   const { vault } = entry;
+  if (vault.relayId) return refreshMoved(entry);
   if (!entry.relay.hasKey) {
     const key = await fetchVaultKey(entry.wallet, entry.relay, vault.slot);
     if (!key) return { members: [], joined: 0, proofs: 0, record: null, proofSlots: [], waitingForKey: true };
@@ -217,6 +224,7 @@ export async function refreshSetup(entry: Unlocked): Promise<Setup> {
   }
   if (setup.record && !entry.ctx) {
     const myIndex = bindSigner(entry.signer, setup, entry.audit?.secretHex);
+    await keepKit(entry, meta, setup);
     entry.ctx = {
       wasm,
       relay: entry.relay,
@@ -313,6 +321,7 @@ async function refreshThreshold(entry: Unlocked, meta: VaultMeta): Promise<Setup
   const setup = await readThresholdSetup({ ...common, relay: entry.relay });
   if (setup.record && !entry.ctx) {
     const myIndex = bindSigner(entry.signer, setup, entry.audit?.secretHex);
+    await keepKit(entry, meta, setup);
     entry.ctx = {
       wasm, relay: entry.relay, vid: vault.vid, network: vault.network, m: vault.m, n: vault.n, slot: vault.slot,
       token: entry.token, signer: entry.signer, setup, myIndex, audit: entry.audit ?? undefined,
@@ -324,6 +333,70 @@ async function refreshThreshold(entry: Unlocked, meta: VaultMeta): Promise<Setup
     };
   } else if (entry.ctx) {
     entry.ctx.setup = setup;
+  }
+  return setup;
+}
+
+/** Keeps this browser's recovery kit (kit.ts) up to date once the vault's setup is known. */
+async function keepKit(entry: Unlocked, meta: VaultMeta, setup: Setup): Promise<void> {
+  if (!entry.sealingKey || !setup.record) return;
+  try {
+    await updateKit(
+      entry.wallet,
+      entry.vault.vid,
+      { sealingKey: entry.sealingKey, addresses: meta.addresses, audit: !!meta.audit, threshold: !!entry.vault.threshold },
+      { setup: { record: setup.record, members: setup.members } },
+    );
+  } catch {
+    /* storage full or unavailable: the vault still works, only the offline copy is missing */
+  }
+}
+
+/** Records the vault's unspent deposits in the recovery kit (called while the vault is open). */
+export async function keepKitDeposits(entry: Unlocked, deposits: import("./flow").Deposit[]): Promise<void> {
+  if (!entry.sealingKey || !entry.ctx) return;
+  try {
+    const meta = await entry.relay.meta();
+    await updateKit(entry.wallet, entry.vault.vid, { sealingKey: entry.sealingKey, addresses: meta.addresses, audit: !!meta.audit, threshold: !!entry.vault.threshold }, { deposits });
+  } catch {
+    /* as above */
+  }
+}
+
+/** A vault that moved off its board: the checks are in move.ts (readMovedVault). */
+async function refreshMoved(entry: Unlocked): Promise<Setup> {
+  const { vault } = entry;
+  if (entry.failed) throw new Error(entry.failed.message);
+  if (vault.threshold && !(await loadShare(entry.wallet, vault.vid))) {
+    throw new Error("Your share of this vault's key is not in this browser. Restore it from your backup file, or ask the other members to repair it.");
+  }
+  let read;
+  try {
+    read = await readMovedVault({
+      wasm, wallet: entry.wallet, relay: entry.relay, token: entry.token, vid: vault.vid, network: vault.network, slot: vault.slot,
+      kit: await loadKit(entry.wallet, vault.vid), sealingKey: entry.sealingKey, sendKeys: !entry.keysPublished,
+    });
+  } catch (e) {
+    if (e instanceof MovedVaultError) entry.failed = { message: e.message, slots: e.slots };
+    throw e;
+  }
+  if (read.state === "waiting") return { members: [], joined: 0, proofs: 0, record: null, proofSlots: [], waitingForKey: read.forKey };
+  entry.sealingKey = read.sealingKey;
+  entry.audit = read.audit;
+  entry.keysPublished = true;
+  const setup = read.setup;
+  if (!entry.ctx) {
+    const myIndex = bindSigner(entry.signer, setup, entry.audit?.secretHex);
+    await keepKit(entry, await entry.relay.meta(), setup);
+    entry.ctx = {
+      wasm, relay: entry.relay, vid: vault.vid, network: vault.network, m: vault.m, n: vault.n, slot: vault.slot,
+      token: entry.token, signer: entry.signer, setup, myIndex, audit: entry.audit ?? undefined,
+      tipHeight: async () => (await rpcTip()).height,
+      submit: async (txJson) => {
+        const out = await rpcSubmit(txJson);
+        return { accepted: out.accepted, result: out.result };
+      },
+    };
   }
   return setup;
 }

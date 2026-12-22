@@ -6,7 +6,8 @@
 // What is NOT in it: the member's signing key (it is recomputed from the seed and the vault id).
 import type * as Wasm from "@chironbuilder/tari-l1-wasm";
 import { b64uToBytes, bytesToB64u, hexToBytes, importSecretKey, open, seal } from "./crypto";
-import type { Deposit } from "./flow";
+import type { Deposit, MemberInfo } from "./flow";
+import { validSetup } from "./kit";
 
 type Wallet = InstanceType<typeof Wasm.WasmWallet>;
 
@@ -33,6 +34,15 @@ export interface BackupContent {
   backend?: "ootle";
   /** The board's component address, for an Ootle vault. */
   board?: string;
+  /** The member addresses in slot order and the audit flag: with `members`, enough to move the vault to a new
+   *  mailbox from this file alone (move.ts). Absent in files made before that. */
+  addresses?: string[];
+  audit?: boolean;
+  /** The checked setup's members (key, slot, name), in the order of `record`. */
+  members?: MemberInfo[];
+  /** For a vault that already moved to the relay: its id there, and the board it came from. */
+  relayId?: string;
+  movedFrom?: string;
 }
 
 interface BackupFile {
@@ -95,5 +105,14 @@ export async function openBackup(wallet: Wallet, text: string): Promise<BackupCo
   if (!Array.isArray(content.deposits) || content.deposits.length > 10_000 || !content.deposits.every(okDeposit)) {
     throw new Error("This backup is not valid.");
   }
+  if (content.addresses !== undefined && (!Array.isArray(content.addresses) || content.addresses.length !== content.n || !content.addresses.every((a) => typeof a === "string" && /^[1-9A-HJ-NP-Za-km-z]{40,200}$/.test(a)))) {
+    throw new Error("This backup is not valid.");
+  }
+  if (content.audit !== undefined && typeof content.audit !== "boolean") throw new Error("This backup is not valid.");
+  if (content.members !== undefined && (content.record === null || !validSetup({ record: content.record, members: content.members }, content.n))) {
+    throw new Error("This backup is not valid.");
+  }
+  if (content.relayId !== undefined && !/^[0-9a-f]{64}$/.test(String(content.relayId))) throw new Error("This backup is not valid.");
+  if (content.movedFrom !== undefined && !/^component_[0-9a-f]{64}$/.test(String(content.movedFrom))) throw new Error("This backup is not valid.");
   return content;
 }

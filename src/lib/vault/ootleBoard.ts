@@ -96,6 +96,8 @@ export class OotleVaultRelay extends VaultRelay {
   /** Refreshes run one at a time (several readers poll at once); a waiting one is shared. */
   private running: Promise<void> = Promise.resolve();
   private waiting: Promise<void> | null = null;
+  /** Ootle cannot be reached: only the entries this device read before are served, and nothing is written. */
+  private offline = false;
 
   constructor(
     private chain: BoardChain,
@@ -152,7 +154,24 @@ export class OotleVaultRelay extends VaultRelay {
     return next;
   }
 
+  /**
+   * For when Ootle cannot be reached (an outage, a network reset): serves the entries this device read and
+   * checked on earlier visits, from its cache, and refuses every write. Those entries are exactly what the board
+   * held then, so everything built on them (the vault key copy, the setup, deposit records) is checked again as
+   * usual by whoever reads it. Returns how many entries there are.
+   */
+  async loadOffline(board: string): Promise<number> {
+    if (!this.cfg.cache) throw new BoardError("This browser keeps no copy of the board.");
+    const cached = await this.cfg.cache.load(board);
+    if (!cached.every((e, i) => e.seq === i + 1)) throw new BoardError("This browser's copy of the board is damaged.");
+    this.entries = cached;
+    this.offline = true;
+    this.cacheLoaded = true;
+    return cached.length;
+  }
+
   private async readNew(): Promise<void> {
+    if (this.offline) return;
     const st = await this.chain.state();
     this.check(st);
     this.current = st;
@@ -217,6 +236,7 @@ export class OotleVaultRelay extends VaultRelay {
    * and nothing is written again, so retrying is always safe. The token is a relay concept and is ignored.
    */
   protected override async transportPut(key: string, _token: string, text: string): Promise<boolean> {
+    if (this.offline) throw new BoardError("Ootle cannot be reached, so nothing can be written to this vault's board.");
     await this.refresh();
     const before = this.mine(key);
     if (before) return before.value === text;

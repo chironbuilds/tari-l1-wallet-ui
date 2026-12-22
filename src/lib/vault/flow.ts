@@ -956,3 +956,24 @@ export function stalledSlots(ctx: VaultCtx, view: SweepView): number[] {
   });
   return out;
 }
+
+/**
+ * The vault's deposits (change of accepted payments included) and payments, as the vault page shows them.
+ * A change record put back from a backup (dep/chg-<sid>) is the same deposit as the change computed from its
+ * payment; the computed one wins whenever the payment is still readable.
+ */
+export async function readBook(ctx: VaultCtx): Promise<{ deposits: Deposit[]; payments: PaymentSummary[] }> {
+  const [d, ids] = await Promise.all([listDeposits(ctx.relay), listPaymentIds(ctx.relay)]);
+  const payments = (await Promise.all(ids.map((id) => readPayment(ctx, id)))).filter((v): v is PaymentSummary => !!v);
+  payments.sort((a, b) => b.createdAt - a.createdAt);
+  const changes = payments.map((p) => (p.sweep ? changeDepositOf(ctx, p.sweep) : null)).filter((x): x is Deposit => !!x);
+  const byId = new Map<string, Deposit>();
+  for (const x of [...d, ...changes]) byId.set(x.id, x);
+  return { deposits: [...byId.values()], payments };
+}
+
+/** Deposits no payment of `phases` uses. The vault page counts every payment that is not cancelled. */
+export function unusedDeposits(book: { deposits: Deposit[]; payments: PaymentSummary[] }, using: (p: PaymentSummary) => boolean): Deposit[] {
+  const used = new Set(book.payments.filter(using).map((p) => p.depositId));
+  return book.deposits.filter((d) => !used.has(d.id));
+}

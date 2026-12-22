@@ -273,3 +273,24 @@ export async function readThresholdSetup(p: Pick<DkgParams, "wasm" | "relay" | "
   }
   return { members, joined: members.length, proofs: proofSlots.length, record, proofSlots };
 }
+
+/**
+ * On a new mailbox for a vault whose key already exists (the vault moved off its board), confirms that key
+ * again: the same group key and public shares, signed again with the address key, exactly as at the end of
+ * key setup. Nothing is generated. Refused unless this member's own share is the one listed for it, so a
+ * member never vouches for a key it cannot sign for. The proof of possession follows through `stepProof`.
+ */
+export async function vouchForKnownKey(
+  p: Pick<DkgParams, "wasm" | "wallet" | "relay" | "token" | "vid" | "network" | "m" | "n" | "slot">,
+  signer: Signer,
+  known: { groupKeyHex: string; sharesHex: string[] },
+): Promise<void> {
+  if (known.sharesHex.length !== p.n || known.sharesHex[p.slot] !== signer.publicKeyHex) {
+    throw new DkgError("Your share does not belong to this vault's key, so you cannot confirm it.", [p.slot]);
+  }
+  const items = (await p.relay.items("dkg/")) as Record<string, any>;
+  if (items[doneKey(p.slot)]) return;
+  const hash = resultHash(p.wasm, p, known.groupKeyHex, known.sharesHex);
+  const payload: DonePayload = { groupKeyHex: known.groupKeyHex, sharesHex: known.sharesHex, hash, sig: sign(p.wallet, "bind", doneMessage(p.vid, hash)) };
+  await p.relay.put(doneKey(p.slot), p.token, payload);
+}
