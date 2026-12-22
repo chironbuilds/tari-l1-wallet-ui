@@ -14,7 +14,7 @@ LIMITS.writesPerMinute = 1e9; LIMITS.readsPerMinute = 1e9; LIMITS.createPerHour 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const out = fs.mkdtempSync(path.join(os.tmpdir(), "vault-e2e-"));
 await build({
-  entryPoints: { flow: path.join(here, "../src/lib/vault/flow.ts"), relay: path.join(here, "../src/lib/vault/relay.ts"), crypto: path.join(here, "../src/lib/vault/crypto.ts"), membership: path.join(here, "../src/lib/vault/membership.ts"), audit: path.join(here, "../src/lib/vault/audit.ts"), backup: path.join(here, "../src/lib/vault/backup.ts"), dkg: path.join(here, "../src/lib/vault/dkg.ts"), ootleBoard: path.join(here, "../src/lib/vault/ootleBoard.ts"), ootleChain: path.join(here, "../src/lib/vault/ootleChain.ts"), definition: path.join(here, "../src/lib/vault/definition.ts"), move: path.join(here, "../src/lib/vault/move.ts"), kit: path.join(here, "../src/lib/vault/kit.ts"), shares: path.join(here, "../src/lib/vault/shares.ts") },
+  entryPoints: { flow: path.join(here, "../src/lib/vault/flow.ts"), relay: path.join(here, "../src/lib/vault/relay.ts"), crypto: path.join(here, "../src/lib/vault/crypto.ts"), membership: path.join(here, "../src/lib/vault/membership.ts"), audit: path.join(here, "../src/lib/vault/audit.ts"), backup: path.join(here, "../src/lib/vault/backup.ts"), dkg: path.join(here, "../src/lib/vault/dkg.ts"), ootleBoard: path.join(here, "../src/lib/vault/ootleBoard.ts"), ootleChain: path.join(here, "../src/lib/vault/ootleChain.ts"), definition: path.join(here, "../src/lib/vault/definition.ts"), move: path.join(here, "../src/lib/vault/move.ts"), kit: path.join(here, "../src/lib/vault/kit.ts"), shares: path.join(here, "../src/lib/vault/shares.ts"), links: path.join(here, "../src/lib/vault/links.ts") },
   outdir: out, bundle: true, format: "esm", platform: "node", logLevel: "error", external: ["@chironbuilder/tari-l1-wasm", "@chironbuilder/ootle-sdk"],
 });
 const imp = (n) => import(pathToFileURL(path.join(out, `${n}.js`)).href);
@@ -31,6 +31,7 @@ const DEF = await imp("definition");
 const memoryStorage = () => { const m = new Map(); return { getItem: (k) => m.get(k) ?? null, setItem: (k, v) => m.set(k, String(v)), removeItem: (k) => m.delete(k) }; };
 globalThis.localStorage = memoryStorage();
 const MV = await imp("move"), KIT = await imp("kit"), SH = await imp("shares");
+const LK = await imp("links");
 
 // An in-memory stand-in for the VaultBoard contract (contracts/vault-board), with its rules: a binding needs the
 // member's L1 "bind" signature for this board, slot and generation; only bound keys write; a key that names a slot
@@ -146,6 +147,20 @@ const check = (name, ok, extra = "") => { console.log(`${ok ? "PASS" : "FAIL"}: 
 const expectThrow = async (name, fn) => { try { await fn(); check(name, false, "did not throw"); } catch (e) { check(name, true, String(e.message ?? e).slice(0, 60)); } };
 
 const addressOf = (w) => { const a = w.getAddress(); const t = a.toBase58(); a.free(); return t; };
+{
+  // Invite links say where the vault's messages go: its board, or its place on the relay after a move.
+  const vid = "ab".repeat(32), board = "component_" + "cd".repeat(32), relay = "ef".repeat(32);
+  const round = (v) => LK.parseLink(LK.linkUrl("https://x", LK.inviteFor(v)));
+  check("links: a board vault's invite carries its board", round({ vid, backend: "ootle", board })?.board === board);
+  check("links: a moved vault's invite carries its relay place", round({ vid, relayId: relay, movedFrom: board })?.relay === relay);
+  check("links: a relay vault's invite carries neither", (() => { const l = round({ vid }); return l && !l.board && !l.relay; })());
+  const bad = (o) => LK.parseLink("https://x/#vault=" + Buffer.from(JSON.stringify({ t: "invite", vid, ...o })).toString("base64url"));
+  check("links: a board and a relay place together, or malformed ones, are refused", bad({ board, relay }) === null && bad({ relay: "zz" }) === null && bad({ board: "component_x" }) === null);
+  check("links: an invite matches the stored vault only where it lives (or moved from)",
+    LK.inviteMatches({ backend: "ootle", board }, { board }) && !LK.inviteMatches({ backend: "ootle", board }, {}) &&
+    LK.inviteMatches({ relayId: relay, movedFrom: board }, { relay }) && LK.inviteMatches({ relayId: relay, movedFrom: board }, { board }) &&
+    !LK.inviteMatches({ relayId: relay }, { relay: "00".repeat(32) }) && LK.inviteMatches({}, {}) && !LK.inviteMatches({}, { board }));
+}
 
 // Members are wallets. Nobody hands out a secret: tokens, signing keys and the sealing key all
 // come from each wallet (the sealing key is delivered encrypted to each member's address).

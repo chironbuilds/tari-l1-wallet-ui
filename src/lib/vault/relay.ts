@@ -55,6 +55,8 @@ export interface VaultMeta {
   /** Threshold vaults on an Ootle board only: each member's share can be rebuilt from their seed (docs 19.5). */
   seedShares?: boolean;
   claimed: boolean[];
+  /** For a vault the relay adopted from a board (move.ts): the vault's own id. */
+  adoptedFrom?: string;
 }
 
 /** Registers a vault by its members' addresses. No member secret is created or sent. */
@@ -105,7 +107,14 @@ export async function adoptRelayVault(base: string, d: AdoptedVault): Promise<st
 }
 
 export async function readVaultMeta(base: string, vid: string): Promise<VaultMeta> {
-  return json(await call(base, `/${vid}/meta`));
+  const m = await json<VaultMeta>(await call(base, `/${vid}/meta`));
+  // Anything that is not a whole vault description (a proxy's error page, a relay of another kind) is refused
+  // here rather than shown as a vault.
+  const ok = !!m && Number.isInteger(m.m) && Number.isInteger(m.n) && m.m >= 2 && m.m <= m.n && typeof m.network === "string" &&
+    Array.isArray(m.addresses) && m.addresses.length === m.n && m.addresses.every((a) => typeof a === "string") &&
+    Array.isArray(m.claimed) && m.claimed.length === m.n;
+  if (!ok) throw new RelayError(502, "The relay's answer is not a vault description.");
+  return m;
 }
 
 /** Claims a slot with a token only the member's wallet can re-create; `sig` is the wallet's address-key signature. */

@@ -10,7 +10,7 @@ import {
   type Deposit, type PaymentSummary, type RecipientLink, type Setup,
 } from "../../lib/vault/flow";
 import { keepKitDeposits, refreshSetup, wasm, type Unlocked } from "../../lib/vault/runtime";
-import { linkUrl } from "../../lib/vault/links";
+import { inviteFor, linkUrl } from "../../lib/vault/links";
 import { PaymentCard } from "./PaymentCard";
 import { createBackup } from "../../lib/vault/backup";
 import { loadShare } from "../../lib/vault/shares";
@@ -85,7 +85,7 @@ function SettingUpThreshold({ entry, onBack }: { entry: Unlocked; onBack: () => 
   const { vault } = entry;
   const stage = entry.progress?.stage ?? "round1";
   const rank = { round1: 0, round2: 1, confirm: 2, proofs: 3, done: 4 }[stage];
-  const link = linkUrl(window.location.origin, { t: "invite", vid: vault.vid });
+  const link = linkUrl(window.location.origin, inviteFor(vault));
   const failed = entry.failed;
   const who = (failed?.slots ?? []).map((s) => `member ${s + 1}`).join(", ");
   return (
@@ -132,7 +132,7 @@ function SettingUp({ entry, setup, onBack }: { entry: Unlocked; setup: Setup; on
   if (vault.threshold) return <SettingUpThreshold entry={entry} onBack={onBack} />;
   const allJoined = setup.joined === vault.n;
   const myProof = setup.proofSlots.includes(vault.slot);
-  const link = linkUrl(window.location.origin, { t: "invite", vid: vault.vid });
+  const link = linkUrl(window.location.origin, inviteFor(vault));
   return (
     <div className="space-y-5">
       <Header vault={vault} onBack={onBack} badge={<Badge tone="amber">Setting up</Badge>} />

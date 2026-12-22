@@ -4,8 +4,8 @@ import { useStore } from "../../store";
 import { Badge, Button, Card, CopyButton, Field, Segmented, TextInput } from "../ui";
 import { useToast } from "../toast";
 import { importSecretKey, newSecretKey } from "../../lib/vault/crypto";
-import { createRelayVault, readVaultMeta, VaultRelay } from "../../lib/vault/relay";
-import { linkUrl, parseLink, type VaultLink } from "../../lib/vault/links";
+import { adoptedRelayId, createRelayVault, readVaultMeta, VaultRelay } from "../../lib/vault/relay";
+import { inviteMatches, linkUrl, parseLink, type VaultLink } from "../../lib/vault/links";
 import { claimMySlot, mySlot, publishVaultKey, spendKeyOf } from "../../lib/vault/membership";
 import { loadVaults, removeVault, saveVault, type StoredVault } from "../../lib/vault/storage";
 import { getUnlocked, relayBase, unlockVault, wasm, type Unlocked } from "../../lib/vault/runtime";
@@ -36,8 +36,8 @@ function viewForLink(link: VaultLink | null | undefined): View | null {
   if (!link) return null;
   if (link.t === "invite") {
     const mine = loadVaults().find((v) => v.vid === link.vid);
-    // Same vault id on another board (or a board link for a relay vault): not this vault. Join refuses it.
-    if (mine && (link.board ?? null) !== (mine.backend === "ootle" ? mine.board ?? null : null)) return { k: "join", link };
+    // Same vault id somewhere else (another board, or a board link for a relay vault): not this vault. Join refuses it.
+    if (mine && !inviteMatches(mine, link)) return { k: "join", link };
     return mine ? { k: "open", vid: mine.vid } : { k: "join", link };
   }
   if (link.t === "sweep") return { k: "open", vid: link.vid, sid: link.sid };
@@ -416,13 +416,24 @@ function Join({ link, onDone, onBack }: { link: Extract<VaultLink, { t: "invite"
           if (b.vaultId !== link.vid) throw new Error("This invite's board belongs to another vault.");
           return parseBoardMeta(b.meta, NETWORK_FOR_VAULTS);
         })
-      : readVaultMeta(relayBase(), link.vid)
+      : link.relay
+        ? readVaultMeta(relayBase(), link.relay).then(async (m) => {
+            // A vault that moved to the relay: the relay's copy must be this vault, at the id its description gives.
+            const id = await adoptedRelayId({ vault: link.vid, m: m.m, n: m.n, network: m.network, addresses: m.addresses, audit: !!m.audit, threshold: !!m.threshold });
+            if (m.adoptedFrom !== link.vid || id !== link.relay) throw new Error("This invite's relay place belongs to another vault.");
+            return m;
+          })
+        : readVaultMeta(relayBase(), link.vid).catch((e) => {
+            throw /unknown vault/i.test(String(e?.message ?? e))
+              ? new Error("The relay does not know this vault. If it runs on Ootle, this link is missing its board: ask for the invite link again (links copied from a vault's page before 23 December 2026 left it out).")
+              : e;
+          })
     ).then(
       (m) => alive && setMeta(m),
       (e) => alive && setProblem(e instanceof Error ? e.message : String(e)),
     );
     return () => { alive = false; };
-  }, [link.vid, link.board]);
+  }, [link.vid, link.board, link.relay]);
 
   const slot = meta && wallet ? mySlot(wasm, wallet, meta) : -1;
   // A vault id this wallet already has, described differently: someone may have copied a real vault's id into
@@ -435,10 +446,11 @@ function Join({ link, onDone, onBack }: { link: Extract<VaultLink, { t: "invite"
     setBusy(true);
     try {
       if (link.board && !l2.identity) throw new Error(l2.error ? `This vault runs on Ootle and your Ootle account could not be opened: ${l2.error}` : "Your Ootle account is still opening; try again in a moment.");
-      if (!link.board) await claimMySlot(relayBase(), link.vid, slot, wallet);
+      if (!link.board) await claimMySlot(relayBase(), link.relay ?? link.vid, slot, wallet);
       const stored: StoredVault = {
         vid: link.vid, label: link.label ?? `Vault ${link.vid.slice(0, 6)}`, network: meta.network, m: meta.m, n: meta.n,
         slot, me: me.trim(), createdAt: Date.now(), ...(meta.threshold ? { threshold: true } : {}), ...(link.board ? { backend: "ootle" as const, board: link.board } : {}),
+        ...(link.relay ? { relayId: link.relay } : {}),
       };
       saveVault(stored);
       await unlockVault(stored, wallet, l2.identity ? { account: l2.identity.account } : null);
