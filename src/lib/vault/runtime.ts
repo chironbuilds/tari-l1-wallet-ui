@@ -5,7 +5,7 @@
 // mid-payment means the payment must be re-created. That is the safe failure.
 import * as wasm from "@chironbuilder/tari-l1-wasm";
 import { importSecretKey } from "./crypto";
-import { DkgError, readThresholdSetup, stepDkg, stepProof, type DkgProgress } from "./dkg";
+import { DkgError, readThresholdSetup, resendRound2, stepDkg, stepProof, type DkgProgress } from "./dkg";
 import { loadDkgState, loadShare, removeDkgState, saveDkgState, saveShare } from "./shares";
 import { bindSigner, deriveAudit, postMyProof, postMyPub, readSetup, type AuditKeys, type Setup, type VaultCtx } from "./flow";
 import { bindMessage, claimMySlot, fetchVaultKey, publishVaultKey, sign, spendKeyOf } from "./membership";
@@ -262,9 +262,32 @@ async function refreshThreshold(entry: Unlocked, meta: VaultMeta): Promise<Setup
   const haveShare = await loadShare(entry.wallet, vault.vid);
   const params = { ...common, relay: entry.relay, token: entry.token, slot: vault.slot };
   if (haveShare) {
-    // Share already saved (a reload, a restore, or an earlier poll): only the proof step is left.
+    // Share already saved (a reload, a restore, or an earlier poll): only the proof step is left, plus
+    // making sure every other member got my round 2 package (a write that failed earlier is retried here).
+    if (entry.progress?.stage !== "done") {
+      const saved = await loadDkgState(entry.wallet, vault.vid);
+      let mine: InstanceType<typeof wasm.WasmDkg> | null = null;
+      if (saved) {
+        try { mine = wasm.WasmDkg.fromState(saved); } catch { mine = null; }
+      }
+      if (!mine && seeded) {
+        const def = await definitionHash({ vid: vault.vid, network: meta.network, m: meta.m, n: meta.n, addresses, audit: !!meta.audit, threshold: true, seedShares: true });
+        mine = wasm.WasmDkg.fromSeed(entry.wallet, vault.slot + 1, meta.n, meta.m, def);
+      }
+      if (mine) {
+        try {
+          await resendRound2({ wasm, relay: entry.relay, token: entry.token, vid: vault.vid, n: vault.n, slot: vault.slot, addresses }, mine);
+        } catch {
+          /* retried on the next poll */
+        } finally {
+          mine.free();
+        }
+      }
+    }
     try {
       entry.progress = await stepProof(params, entry.signer);
+      // Kept until setup is done: it is what lets me resend a package another member never got.
+      if (entry.progress.stage === "done") removeDkgState(vault.vid);
     } catch (e) {
       if (e instanceof DkgError) entry.failed = { message: e.message, slots: e.slots };
       throw e;
@@ -301,7 +324,6 @@ async function refreshThreshold(entry: Unlocked, meta: VaultMeta): Promise<Setup
       await saveShare(entry.wallet, 0, vault.vid, holder.current.exportSecretKeyHex());
       entry.signer.free();
       entry.signer = holder.current;
-      removeDkgState(vault.vid);
       entry.dkg.free();
       entry.dkg = undefined;
     }

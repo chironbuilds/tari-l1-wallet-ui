@@ -163,6 +163,30 @@ const addressOf = (w) => { const a = w.getAddress(); const t = a.toBase58(); a.f
     !LK.inviteMatches({ relayId: relay }, { relay: "00".repeat(32) }) && LK.inviteMatches({}, {}) && !LK.inviteMatches({}, { board }) && !LK.inviteMatches({}, { relay }));
 }
 
+{
+  // A member's round 2 write to one member fails once: it is retried on its own, and setup still finishes.
+  // (Before, a member whose first package landed never retried the rest, and that member waited forever.)
+  let failed = 0;
+  const g = await formThresholdGroup(2, 3, { failPut: (slot, key) => (slot === 0 && key === "dkg/slot0/to2" && failed++ === 0 ? "throw" : null) });
+  check("dkg: a round 2 write that fails once is retried, and setup finishes", failed >= 2 && !!g.setup.record);
+}
+{
+  // A package lost for good while its sender finished: the sender's kept state resends it.
+  let lose = true;
+  const g = await formThresholdGroup(2, 3, { failPut: (slot, key) => (lose && slot === 0 && key === "dkg/slot0/to2" ? "drop" : null), incomplete: true });
+  const stuck = g.last[2];
+  lose = false;
+  const sender = g.members[0];
+  await D.resendRound2({ wasm, relay: sender.relay, token: sender.token, vid: g.vid, n: 3, slot: 0, addresses: g.addresses }, wasm.WasmDkg.fromState(sender.saved));
+  let after = [];
+  for (let r = 0; r < 6 && !after.every((x) => x.stage === "done"); r++) {
+    after = [];
+    for (const mem of g.members) after.push(mem.shareSigner.current ? await D.stepProof(mem.params, mem.shareSigner.current) : await D.stepDkg(mem.params, mem.dkg, mem.shareSigner));
+  }
+  check("dkg: a member left waiting on a lost package gets it resent and setup finishes",
+    stuck?.stage === "round2" && stuck.have === 1 && after.every((x) => x.stage === "done"));
+}
+
 // Members are wallets. Nobody hands out a secret: tokens, signing keys and the sealing key all
 // come from each wallet (the sealing key is delivered encrypted to each member's address).
 async function formGroup(m, n, labels, audit = false) {
@@ -200,7 +224,7 @@ async function formGroup(m, n, labels, audit = false) {
 }
 
 // A threshold vault: the key comes from the distributed key generation, nobody holds the group secret.
-async function formThresholdGroup(m, n, { tamper, audit = false, reload = false, board = null, seeded = false } = {}) {
+async function formThresholdGroup(m, n, { tamper, audit = false, reload = false, board = null, seeded = false, failPut = null, incomplete = false } = {}) {
   const wallets = Array.from({ length: n }, () => new wasm.WasmWallet("esmeralda"));
   const addresses = wallets.map(addressOf);
   const verify = (a, p, msg, nonce, sig) => wasm.verifyVaultMember(a, p, msg, nonce, sig);
@@ -223,6 +247,16 @@ async function formThresholdGroup(m, n, { tamper, audit = false, reload = false,
   for (const mem of members) mem.relay.setKey(await C.importSecretKey(await M.fetchVaultKey(mem.wallet, mem.relay, mem.slot)));
   const auditKeys = audit ? flow.deriveAudit(wasm, "esmeralda", vid, vaultKey) : undefined;
   const definition = seeded ? await DEF.definitionHash({ vid, network: "esmeralda", m, n, addresses, audit, threshold: true, seedShares: true }) : null;
+  // A write that does not land: failPut(slot, key) returns "throw" (the write fails) or "drop" (lost quietly).
+  if (failPut) for (const mem of members) {
+    const put = mem.relay.put.bind(mem.relay);
+    mem.relay.put = async (key, ...rest) => {
+      const how = failPut(mem.slot, key);
+      if (how === "throw") throw new Error("write did not land");
+      if (how === "drop") return true;
+      return put(key, ...rest);
+    };
+  }
   for (const mem of members) {
     mem.dkg = seeded ? wasm.WasmDkg.fromSeed(mem.wallet, mem.slot + 1, n, m, definition) : new wasm.WasmDkg("esmeralda", mem.slot + 1, n, m);
     mem.params = { wasm, wallet: mem.wallet, relay: mem.relay, token: mem.token, vid, network: "esmeralda", m, n, slot: mem.slot, addresses, label: `member${mem.slot}`, auditPublicHex: auditKeys?.publicHex, seeded };
@@ -233,11 +267,17 @@ async function formThresholdGroup(m, n, { tamper, audit = false, reload = false,
     for (const mem of members) {
       // A page reload: the key generation is rebuilt from its saved state, as the wallet does from its sealed copy.
       if (reload && !mem.shareSigner.current) mem.dkg = wasm.WasmDkg.fromState(mem.dkg.exportState());
-      last.push(await D.stepDkg(mem.params, mem.dkg, mem.shareSigner, async () => { if (!mem.shareSigner.current) mem.saved = mem.dkg.exportState(); }));
+      try {
+        last.push(await D.stepDkg(mem.params, mem.dkg, mem.shareSigner, async () => { if (!mem.shareSigner.current) mem.saved = mem.dkg.exportState(); }));
+      } catch (e) {
+        if (!failPut || e instanceof D.DkgError) throw e;
+        last.push({ stage: "error" }); // retried on the next poll, as the wallet does
+      }
     }
     if (tamper && round === tamper.afterRound) await tamper.run({ vid, members });
     if (last.every((x) => x.stage === "done")) break;
   }
+  if (incomplete) return { vid, members, last, addresses };
   const setup = await D.readThresholdSetup({ wasm, relay: members[0].relay, vid, network: "esmeralda", m, n, addresses, auditPublicHex: auditKeys?.publicHex });
   assert.ok(setup.record, "threshold policy record complete: " + JSON.stringify(last));
   for (const mem of members) {

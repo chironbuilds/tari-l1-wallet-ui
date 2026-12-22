@@ -82,6 +82,46 @@ export type DkgProgress = { stage: "round1" | "round2" | "confirm" | "proofs" | 
 type Dkg = InstanceType<WasmModule["WasmDkg"]>;
 type Signer = InstanceType<WasmModule["WasmVaultSigner"]>;
 
+type PostParams = Pick<DkgParams, "wasm" | "relay" | "token" | "vid" | "n" | "slot" | "addresses">;
+
+/**
+ * Posts my round 2 package to every member who does not have one from me yet. Each is checked on its own:
+ * one failed write (an Ootle transaction that did not land) must not stop the rest from being retried, or
+ * that member waits for my package forever.
+ */
+async function postRound2(p: PostParams, items: Record<string, any>, out: Record<string, string>): Promise<void> {
+  const { wasm, relay, slot } = p;
+  for (const [idText, pkg] of Object.entries(out)) {
+    const to = Number(idText) - 1;
+    if (to === slot || to < 0 || to >= p.n || items[toKey(slot, to)]) continue;
+    const wrapped = JSON.parse(wasm.vaultWrapSecret(p.addresses[to], wrapContext(p.vid, slot, to))) as { ephemeralPubHex: string; sharedHex: string };
+    const c = await seal(await aesFromShared(wrapped.sharedHex), `${p.vid}|${toKey(slot, to)}`, { pkg });
+    await relay.put(toKey(slot, to), p.token, { e: wrapped.ephemeralPubHex, c });
+  }
+}
+
+/**
+ * For a member who already has its share: posts any of my round 2 packages still missing from the board, so a
+ * member whose copy never landed can finish. `dkg` is my saved key-setup state (or, for a seed-share vault, the
+ * one rebuilt from the seed). Does nothing once every member has mine.
+ */
+export async function resendRound2(p: PostParams, dkg: Dkg): Promise<void> {
+  const items = (await p.relay.items("dkg/")) as Record<string, any>;
+  const lacking = [...Array(p.n).keys()].filter((s) => s !== p.slot && !items[toKey(p.slot, s)]);
+  if (lacking.length === 0) return;
+  // My own round 1 package on the board must be this state's, or the packages would not fit the key.
+  if (items[r1Key(p.slot)]?.pkg !== dkg.round1Package()) return;
+  const othersR1: Record<string, string> = {};
+  for (let s = 0; s < p.n; s++) {
+    if (s === p.slot) continue;
+    const pkg = items[r1Key(s)]?.pkg;
+    if (typeof pkg !== "string" || !HEX.test(pkg) || pkg.length >= 4096) return;
+    othersR1[String(s + 1)] = pkg;
+  }
+  const out = JSON.parse(dkg.round2Output() || dkg.round2(JSON.stringify(othersR1))) as Record<string, string>;
+  await postRound2(p, items, out);
+}
+
 /**
  * Advances this member's side of the key setup as far as the relay's state allows. Safe to call
  * repeatedly. `dkg` is this page's `WasmDkg`, restored from its saved state after a reload. For a vault
@@ -125,7 +165,6 @@ export async function stepDkg(
   const othersR1 = Object.fromEntries(
     Object.entries(r1).filter(([s]) => Number(s) !== slot).map(([s, v]) => [String(Number(s) + 1), v]),
   );
-  const firstOther = (slot + 1) % n;
   // Round 2 runs once per WasmDkg (a restored one remembers its output). It must run even when my packages
   // are already on the board (a share rebuilt from the seed), because finishing needs its secret.
   let out: Record<string, string>;
@@ -137,14 +176,7 @@ export async function stepDkg(
     const text = String((e as Error).message ?? e);
     throw new DkgError(text, blamed(text, n));
   }
-  if (!items[toKey(slot, firstOther)]) {
-    for (const [idText, pkg] of Object.entries(out)) {
-      const to = Number(idText) - 1;
-      const wrapped = JSON.parse(wasm.vaultWrapSecret(p.addresses[to], wrapContext(p.vid, slot, to))) as { ephemeralPubHex: string; sharedHex: string };
-      const c = await seal(await aesFromShared(wrapped.sharedHex), `${p.vid}|${toKey(slot, to)}`, { pkg });
-      await relay.put(toKey(slot, to), p.token, { e: wrapped.ephemeralPubHex, c });
-    }
-  }
+  await postRound2(p, items, out);
 
   // Open what was sent to me.
   const inbox: Record<string, string> = {};
