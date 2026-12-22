@@ -11,6 +11,7 @@ import { bindSigner, deriveAudit, postMyProof, postMyPub, readSetup, type AuditK
 import { bindMessage, claimMySlot, fetchVaultKey, publishVaultKey, sign, spendKeyOf } from "./membership";
 import { DEFAULT_RELAY, VaultRelay, readVaultMeta, type VaultMeta } from "./relay";
 import { OotleVaultRelay } from "./ootleBoard";
+import { browserEntryCache } from "./boardCache";
 import { L1_NETWORK_BYTE, VAULT_BOARD_TEMPLATE, ootleBoardChain, readBoard } from "./ootleChain";
 import { indexerUrlFor, toOotleNetwork, type NetworkName, type OotleAccount } from "@chironbuilder/ootle-sdk";
 import { saveVault, type StoredVault } from "./storage";
@@ -140,6 +141,7 @@ export async function openBoard(stored: StoredVault, wallet: Wallet | null, ootl
     slot: stored.slot,
     verify: (a, p, msg, nonce, sig) => wasm.verifyVaultMember(a, p, msg, nonce, sig),
     sign: wallet ? (message) => sign(wallet, "bind", message) : null,
+    cache: browserEntryCache(),
   });
   await relay.refresh(); // refuses a board that is not exactly this vault's
   return { meta, relay };

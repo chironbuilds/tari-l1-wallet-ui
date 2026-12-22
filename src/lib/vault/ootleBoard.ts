@@ -76,17 +76,32 @@ export function namedSlot(key: string): number | null | undefined {
 
 export class BoardError extends Error {}
 
-const FETCH_PARALLEL = 8;
+/**
+ * Entries this device has already read, kept between visits. Entries never change once written, so a
+ * cached one is as good as a fresh one; only the new ones are fetched. A cache that does not fit the board
+ * (longer than it, or out of order) is ignored.
+ */
+export interface EntryCache {
+  load(board: string): Promise<BoardEntry[]>;
+  /** Adds entries that follow on from those already saved for this board. */
+  append(board: string, entries: BoardEntry[]): Promise<void>;
+}
+
+const FETCH_PARALLEL = 16;
 
 export class OotleVaultRelay extends VaultRelay {
   private entries: BoardEntry[] = [];
   private current: BoardState | null = null;
+  private cacheLoaded = false;
+  /** Refreshes run one at a time (several readers poll at once); a waiting one is shared. */
+  private running: Promise<void> = Promise.resolve();
+  private waiting: Promise<void> | null = null;
 
   constructor(
     private chain: BoardChain,
     vid: string,
     key: CryptoKey | null,
-    private cfg: { meta: VaultMeta; memberKeys: string[]; network: number; slot: number; verify: VerifyMember; sign: SignBind | null },
+    private cfg: { meta: VaultMeta; memberKeys: string[]; network: number; slot: number; verify: VerifyMember; sign: SignBind | null; cache?: EntryCache },
   ) {
     super("ootle:", vid, key);
   }
@@ -121,19 +136,43 @@ export class OotleVaultRelay extends VaultRelay {
     if (!Number.isSafeInteger(st.count) || st.count < this.entries.length) throw new BoardError("This board went backwards.");
   }
 
-  /** Reads the board and whatever entries are new. */
-  async refresh(): Promise<void> {
+  /**
+   * Reads the board and whatever entries are new. Calls never overlap: two at once would both append the
+   * same entries and the count would drift past the board's, skipping entries for good. A call made while
+   * another runs waits for it and then reads again, so it always sees writes made before it was called.
+   */
+  refresh(): Promise<void> {
+    if (this.waiting) return this.waiting;
+    const next = this.running.catch(() => undefined).then(() => {
+      if (this.waiting === next) this.waiting = null;
+      return this.readNew();
+    });
+    this.waiting = next;
+    this.running = next;
+    return next;
+  }
+
+  private async readNew(): Promise<void> {
     const st = await this.chain.state();
     this.check(st);
     this.current = st;
+    if (!this.cacheLoaded && this.cfg.cache) {
+      this.cacheLoaded = true;
+      const cached = await this.cfg.cache.load(st.board).catch(() => [] as BoardEntry[]);
+      const fits = this.entries.length === 0 && cached.length <= st.count && cached.every((e, i) => e.seq === i + 1);
+      if (fits) this.entries = cached;
+    }
+    const fresh: BoardEntry[] = [];
     for (let from = this.entries.length + 1; from <= st.count; from += FETCH_PARALLEL) {
       const seqs = Array.from({ length: Math.min(FETCH_PARALLEL, st.count - from + 1) }, (_, i) => from + i);
       const got = await Promise.all(seqs.map((s) => this.chain.entry(s)));
       got.forEach((e, i) => {
-        if (e.seq !== seqs[i]) throw new BoardError("The board returned an entry out of order.");
+        if (e.seq !== seqs[i] || e.seq !== this.entries.length + 1) throw new BoardError("The board returned an entry out of order.");
+        this.entries.push(e);
+        fresh.push(e);
       });
-      this.entries.push(...got);
     }
+    if (fresh.length && this.cfg.cache) await this.cfg.cache.append(st.board, fresh).catch(() => undefined);
   }
 
   /** The entries a member may believe, first by number per key. */

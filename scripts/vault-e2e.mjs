@@ -430,6 +430,40 @@ try {
       const fooled = await mk("cc".repeat(32), 2, null).items("dkg/", key);
       board.lie.entry = null;
       check("board: an entry whose slot disagrees with its key is ignored", !("dkg/slot1/r1" in fooled), JSON.stringify(Object.keys(fooled)));
+
+      // Several readers poll at once (a vault's home lists deposits and payments together). Overlapping
+      // refreshes once appended the same entries twice and then skipped later ones for good.
+      const slow = (h, counter) => ({
+        ...h,
+        writer: h.writer,
+        async state() { await new Promise((r) => setTimeout(r, Math.random() * 6)); return h.state(); },
+        async entry(s) { counter.n++; await new Promise((r) => setTimeout(r, Math.random() * 6)); return h.entry(s); },
+      });
+      const fetched = { n: 0 };
+      const [cv, ck, ccfg] = boardCfg(board, vid, addresses, 2, null, meta);
+      const store = new Map(); // an in-memory stand-in for the browser's IndexedDB cache
+      const cache = {
+        async load(b) { return [...(store.get(b) ?? [])]; },
+        async append(b, es) { const have = store.get(b) ?? []; if (es[0]?.seq === have.length + 1) store.set(b, [...have, ...es]); },
+      };
+      const racer = new OB.OotleVaultRelay(slow(board.handle("cc".repeat(32)), fetched), cv, ck, { ...ccfg, cache });
+      await Promise.all(Array.from({ length: 12 }, () => racer.getRawItem("sweep/s1/proposal")));
+      for (let i = 0; i < 5; i++) await other.put(`dkg/slot1/race${i}`, "", { v: i });
+      await Promise.all(Array.from({ length: 12 }, (_, i) => (i % 2 ? racer.rawItems("dkg/") : racer.getRawItem("dkg/slot1/race4"))));
+      const seenKeys = Object.keys(await racer.rawItems("dkg/slot1/race"));
+      check("board: overlapping reads see every entry, each fetched once", seenKeys.length === 5 && fetched.n === board.entries.length, `${seenKeys.length} keys, ${fetched.n} fetches for ${board.entries.length} entries`);
+      check("board: the cache holds every entry in order", (store.get(board.board) ?? []).length === board.entries.length);
+      // a second visit reads only what is new
+      await other.put("dkg/slot1/after", "", { v: "new" });
+      const fetched2 = { n: 0 };
+      const again = new OB.OotleVaultRelay(slow(board.handle("cc".repeat(32)), fetched2), cv, ck, { ...ccfg, cache });
+      const afterVal = await again.getRawItem("dkg/slot1/after");
+      check("board: a second visit fetches only the new entry", fetched2.n === 1 && afterVal !== null, `${fetched2.n} fetches`);
+      // a cache that does not fit the board (longer than it) is ignored, and the board is read in full
+      store.set(board.board, [...store.get(board.board), { seq: board.entries.length + 1, key: "dkg/slot1/fake", slot: 1, value: "x" }]);
+      const fetched3 = { n: 0 };
+      const wary = new OB.OotleVaultRelay(slow(board.handle("cc".repeat(32)), fetched3), cv, ck, { ...ccfg, cache });
+      check("board: a cache longer than the board is ignored", (await wary.getRawItem("dkg/slot1/fake")) === null && fetched3.n === board.entries.length);
     }
 
     // A reload at every step of key setup does not break the vault.

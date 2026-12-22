@@ -698,6 +698,7 @@ The client does not take the contract's or the indexer's word for anything it ca
 - The board must have been created from the published template, for this vault id, this network, and exactly these members' address keys in this order. Anything else is refused.
 - Every binding's L1 signature is verified again. A board reporting a binding that does not verify, or one key in two places, is refused outright: that would mean a wrong template or a dishonest indexer.
 - An entry is believed only if its slot is in range and any slot its key names is that slot. Copies of the vault key (`keys/`) are believed only from the creator, slot 0. Of several entries for one key, the first by number wins.
+- Reads never overlap. Several screens poll at once, and two overlapping reads would append the same entries twice and then skip later ones; each entry is also checked to be the next number before it is kept.
 - A write that fails is checked against the board before anything else happens: if it landed after all, that entry is the answer. So retrying a write after a timeout never writes twice.
 - Everything else is the relay protocol unchanged. Items are sealed under the vault key, and every signature, proof, proposal and the final transaction are verified before anything is acted on. The board order replaces the relay's clock for "first m to join".
 
@@ -706,7 +707,7 @@ The client does not take the contract's or the indexer's word for anything it ca
 - No server in the path. Ordering and delivery come from Ootle consensus. A reader trusts an indexer for what it reads; an indexer can withhold or lag, and anything it invents fails 19.2 or the vault protocol.
 - Costs: every write is an Ootle transaction. Measured on Esmeralda: about 0.01 tTARI and 8 to 10 seconds each; creating a board about 0.02 tTARI. Each member needs some Ootle TARI, which today comes from burning L1 XTM.
 - Privacy is worse than the relay. The member addresses (in `meta`) and their keys, the bindings, and the timing and size of every message are public and permanent. The contents stay sealed.
-- A board does not expire and is never cleared. A browser that opens a vault reads every entry it has not seen, so a vault with a long history takes longer to open on a new device.
+- A board does not expire and is never cleared. A browser keeps the entries it has read (IndexedDB) and fetches only new ones, 16 at a time, so a long history costs time once per device: the first open on a new device reads everything. The cache holds only what the board publishes anyway, and is used only if it is an unbroken run from entry 1 no longer than the board. Like the in-memory copy, it trusts the indexer that served it; clearing the site's data drops it.
 
 ### 19.4 What was tested, and what was not
 
