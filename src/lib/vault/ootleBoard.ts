@@ -143,6 +143,9 @@ export class OotleVaultRelay extends VaultRelay {
       if (!Number.isInteger(e.slot) || e.slot < 0 || e.slot >= this.cfg.meta.n) continue;
       const named = namedSlot(e.key);
       if (named === null || (named !== undefined && named !== e.slot)) continue;
+      // Sealed copies of the vault key come from the creator only; another member could otherwise hand someone a
+      // different key first (the contract cannot tell, since these keys name no slot).
+      if (e.key.startsWith("keys/") && e.slot !== 0) continue;
       if (!out.has(e.key)) out.set(e.key, e);
     }
     return out;

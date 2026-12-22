@@ -165,6 +165,7 @@ token   = from_uniform_bytes( Blake2b-512( &quot;outruna-vault-relay-token-v1&qu
 shared = Blake2b-256( &quot;outruna-vault-wrap-v1:&quot; | ctx | &quot;:&quot; | compress(e * A_i) )     ctx = &quot;vault:&lt;vid&gt;:to:&lt;slot&gt;&quot;
 item   = { E, AES-256-GCM(key = shared, aad = &quot;&lt;vid&gt;|keys/to-&lt;slot&gt;&quot;, {k: K}) }
 </code></pre>
+<p>The creator&#39;s own copy is written first. If creating the vault is interrupted after that, the creator&#39;s wallet recovers <code>K</code> from its copy on the next open and writes the missing copies, leaving existing ones alone.</p>
 <p>The member computes <code>s * E</code> (equal to <code>e * A_i</code>) and the same <code>shared</code>. <code>A_i</code> is the member&#39;s public spend key from their address. A fresh <code>e</code> is used for every item. The KDF input is the DH point and the context string; it does not include <code>E</code> or <code>A_i</code>. That is fine for a one-shot wrap with a fresh <code>e</code>, but a reviewer may prefer them in the hash.</p>
 <h3>5.4 Creating and joining</h3>
 <p><img src="img/setup.svg?v=cc59890b3c" alt="Vault creation and joining"></p>
@@ -347,7 +348,7 @@ item   = { E, AES-256-GCM(key = shared, aad = &quot;&lt;vid&gt;|keys/to-&lt;slot
 <p><strong>Relay shows different member lists to different joiners.</strong> The list comes from the relay when someone joins. A joiner checks that their own address is on it, but a hostile relay could swap the other members for its own and every victim&#39;s own check would still pass. This is not fixed. The fix is to derive the vault id from the parameters, <code>vid = H(m, n, network, addresses)</code>, so the link commits to the list. Until then, members should compare the list out of band.</p>
 <p><strong>Relay or creator seats a key in someone&#39;s slot.</strong> Not possible without that slot&#39;s address key signing the binding. This is tested.</p>
 <p><strong>A member writes into another member&#39;s slot.</strong> The relay requires the slot&#39;s token, and even if it did not, the forged content would fail verification in the wasm.</p>
-<p><strong>Squatting.</strong> A claimed member can write a junk <code>keys/to-&lt;n&gt;</code> before the creator does, or fill a vault&#39;s 600-item budget. This only stalls. The creator can notice and start a new vault.</p>
+<p><strong>Squatting.</strong> Only the creator (slot 0) may write <code>keys/to-&lt;n&gt;</code>: the relay refuses anyone else, and on an Ootle board the client ignores such entries from other slots. Without this rule a member could hand another member a different <code>K</code> first, which stalls setup with nobody to blame and gives the victim a different audit key. A claimed member can still fill a vault&#39;s 600-item budget. That only stalls; the creator can notice and start a new vault.</p>
 <p><strong>Losing the relay&#39;s data.</strong> The funds stay on chain, but the deposit record (the input mask) lives only on the relay. The funder can re-derive their own; other members cannot. Not fixed. The relay also drops a vault after 90 idle days.</p>
 <h2>10. Relation to RFC-8001 and RFC-0204</h2>
 <p>RFC-8001 is descriptive. It contains no MUST, SHOULD or MAY, and no protocol steps. It says a multi-party UTXO can be built either with a shared commitment (blinding factors summed, so all n are needed) or with a shared Tari Script, and points to RFC-0204 for the script details.</p>
@@ -922,7 +923,7 @@ item   = { E, AES-256-GCM(key = shared, aad = &quot;&lt;vid&gt;|keys/to-&lt;slot
 <ul>
 <li>The board must have been created from the published template, for this vault id, this network, and exactly these members&#39; address keys in this order. Anything else is refused.</li>
 <li>Every binding&#39;s L1 signature is verified again. A board reporting a binding that does not verify, or one key in two places, is refused outright: that would mean a wrong template or a dishonest indexer.</li>
-<li>An entry is believed only if its slot is in range and any slot its key names is that slot. Of several entries for one key, the first by number wins.</li>
+<li>An entry is believed only if its slot is in range and any slot its key names is that slot. Copies of the vault key (<code>keys/</code>) are believed only from the creator, slot 0. Of several entries for one key, the first by number wins.</li>
 <li>A write that fails is checked against the board before anything else happens: if it landed after all, that entry is the answer. So retrying a write after a timeout never writes twice.</li>
 <li>Everything else is the relay protocol unchanged. Items are sealed under the vault key, and every signature, proof, proposal and the final transaction are verified before anything is acted on. The board order replaces the relay&#39;s clock for &quot;first m to join&quot;.</li>
 </ul>
@@ -947,13 +948,14 @@ The binding signatures in these tests are made by tari_crypto&#39;s own implemen
 <li>Mutation checks: making the verifier always pass, leaving the generation unchecked or out of the signed message, leaving the board out of the signed message, allowing non-canonical slot numbers, and letting unbound keys write each make tests fail.</li>
 <li>Client, end to end with an in-memory board that applies the contract&#39;s rules:<ul>
 <li>a 2-of-3 threshold vault with an audit key completes key setup and publishes a payment with change;</li>
-<li>strangers, forged and copied bindings, another member&#39;s slot, first-wins, a write that timed out but landed, and moving to a new key;</li>
+<li>strangers, forged and copied bindings, another member&#39;s slot, first-wins, a member racing the creator with a vault key copy, a write that timed out but landed, and moving to a new key;</li>
 <li>a lying indexer: another vault, other members, another network, a binding that does not verify, one key in two places, and an entry whose slot disagrees with its key are all refused.</li>
 </ul>
 </li>
 <li>Live on Esmeralda, the whole protocol through the board: a 2-of-3 threshold vault with an audit key ran its key setup (18 writes, about 5 minutes) and a payment with change (16 writes, about 4 minutes), and a fresh reader rebuilt the board from the chain alone and found the final transaction. The deposit and the final transaction were not sent to an L1 node in this run.</li>
 <li>Live on Esmeralda with the real client code: a board created, read back and recognised; a component of another template refused; both refusals before binding; two members bound with real L1 wallet signatures; encrypted entries written and read by a third party; a 40 KiB entry; another member&#39;s slot refused by the contract; a member moved to a new key, with the old key refused and its old entries still read.</li>
-<li><strong>Not tested:</strong> the wallet screens for this option in a browser. Mainnet (not published there).</li>
+<li>In the browser, on Esmeralda: a wallet created a 2-of-3 threshold vault with an audit key on a new board (about 55 seconds), two scripted members joined from the invite link, and key setup finished in about 160 seconds with the browser showing the vault ready. After a reload the vault opened again from the list, opening the wallet&#39;s Ootle account by itself.</li>
+<li><strong>Not tested:</strong> deposits and payments from the browser screens on a board vault (the scripted run above covers the protocol). Mainnet (not published there).</li>
 </ul>
 <h3>19.5 Open problems</h3>
 <ul>

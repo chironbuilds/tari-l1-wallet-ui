@@ -122,7 +122,7 @@ function SettingUpThreshold({ entry, onBack }: { entry: Unlocked; onBack: () => 
           Waiting for {entry.progress.waitingOn.filter((s) => s !== vault.slot).map((s) => `member ${s + 1}`).join(", ") || "the others"}. They need to open the vault link with their own wallet and keep the page open.
         </p>
       )}
-      {!failed && <Note>Keep this page open until setup finishes. If it is reloaded now, the key setup cannot resume and the vault must be created again.</Note>}
+      {!failed && <Note>Keep this page open until setup finishes. If it is closed or reloaded, open the vault again in this browser and setup carries on where it stopped.</Note>}
     </div>
   );
 }
@@ -299,7 +299,9 @@ function BackupCard({ entry, deposits, onSaved }: { entry: Unlocked; deposits: D
     <Card className="space-y-2 p-4">
       <p className="text-xs font-semibold tracking-wider text-zinc-500 uppercase">Backup</p>
       <p className="text-xs text-zinc-500">
-        If you lose this browser and the server loses this vault, deposits cannot be spent without their records. The backup file holds them,
+        {entry.vault.backend === "ootle"
+          ? "The vault's records stay on its Ootle board, but the board is only as available as Ootle's indexers. The backup file holds them too,"
+          : "If you lose this browser and the server loses this vault, deposits cannot be spent without their records. The backup file holds them,"}
         encrypted so that only your wallet's recovery phrase opens it. Make a new one after you add funds.
         {entry.vault.threshold && " In a threshold vault the file also holds your share of the key, which cannot be recomputed from your recovery phrase: without this file and this browser, you are out of the vault."}
       </p>

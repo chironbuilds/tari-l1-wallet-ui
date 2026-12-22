@@ -106,6 +106,13 @@ test("a member can only write its own slot keys", () => {
   assert.equal(put("sweep/a/slot12/commit", tokens[0], "x")[0], 403, "slot index beyond the vault");
 });
 
+test("only the creator (slot 0) writes sealed copies of the vault key", () => {
+  const { put, tokens } = setup();
+  assert.equal(put("keys/to-1", tokens[2], "racing")[0], 403, "another member handing out a key first");
+  assert.equal(put("keys/to-0", tokens[1], "racing")[0], 403);
+  assert.equal(put("keys/to-1", tokens[0], "creator")[0], 200);
+});
+
 test("receipt keys need the per-sweep receipt token, which a member publishes by hash", () => {
   const { put, get, tokens } = setup();
   const receiptToken = tok();

@@ -193,11 +193,12 @@ function Create({ onDone, onBack }: { onDone: (vid: string) => void; onBack: () 
   const [me, setMe] = useState("");
   const [others, setOthers] = useState<string[]>(Array(11).fill(""));
   const [busy, setBusy] = useState(false);
+  const [step, setStep] = useState<string | null>(null);
   const [audit, setAudit] = useState(false);
   const [kind, setKind] = useState<"multisig" | "threshold">("multisig");
   const [carrier, setCarrier] = useState<"relay" | "ootle">("relay");
   const boardTemplate = VAULT_BOARD_TEMPLATE[NETWORK_FOR_VAULTS] ?? "";
-  const { l2 } = useStore();
+  const l2 = useOotleIdentity(carrier === "ootle");
   const [done, setDone] = useState<{ vid: string; link: string } | null>(null);
 
   const mChoices = useMemo(() => Array.from({ length: n - 1 }, (_, i) => i + 2), [n]);
@@ -219,6 +220,7 @@ function Create({ onDone, onBack }: { onDone: (vid: string) => void; onBack: () 
   async function create() {
     if (!wallet) return;
     setBusy(true);
+    let savedVid: string | null = null;
     try {
       const addresses = [myAddress, ...list];
       const vaultKey = newSecretKey();
@@ -232,13 +234,26 @@ function Create({ onDone, onBack }: { onDone: (vid: string) => void; onBack: () 
         vid = Array.from(crypto.getRandomValues(new Uint8Array(32)), (b) => b.toString(16).padStart(2, "0")).join("");
         const members = addresses.map((a) => spendKeyOf(wasm, a));
         if (members.some((k) => !k)) throw new Error("A member address is not valid.");
+        setStep("Creating the vault's board on Ootle (about 20 seconds)…");
         const board = await createBoard(l2.identity.account, indexer, boardTemplate, { vaultId: vid, meta, network: L1_NETWORK_BYTE[NETWORK_FOR_VAULTS] ?? -1, members: members as string[] });
         const stored: StoredVault = { vid, label: name.trim(), network: NETWORK_FOR_VAULTS, m, n, slot: 0, me: me.trim(), createdAt: Date.now(), backend: "ootle", board, ...(kind === "threshold" ? { threshold: true } : {}) };
         saveVault(stored);
+        savedVid = vid;
+        setStep("Joining the board with your wallet key…");
         const entry = await unlockVault(stored, wallet, { account: l2.identity.account });
         entry.relay.setKey(await importSecretKey(vaultKey));
         entry.sealingKey = vaultKey;
-        await publishVaultKey(wasm, entry.relay, "", addresses, vaultKey);
+        // Each copy is its own Ootle transaction. A failed one is retried; copies already written are skipped.
+        for (let attempt = 1; ; attempt++) {
+          try {
+            await publishVaultKey(wasm, entry.relay, "", addresses, vaultKey, (d, of) => setStep(`Sending the vault key to member ${d + 1} of ${of}…`));
+            break;
+          } catch (e) {
+            if (attempt >= 3) throw e;
+            setStep("An Ootle write failed; trying again…");
+          }
+        }
+        entry.keysPublished = true;
         setDone({ vid, link: linkUrl(window.location.origin, { t: "invite", vid, board }) });
         return;
       }
@@ -251,9 +266,15 @@ function Create({ onDone, onBack }: { onDone: (vid: string) => void; onBack: () 
       await unlockVault(stored, wallet);
       setDone({ vid, link: linkUrl(window.location.origin, { t: "invite", vid }) });
     } catch (e) {
-      toast({ tone: "error", title: "Could not create the vault", message: e instanceof Error ? e.message : String(e) });
+      const saved = savedVid !== null && loadVaults().some((v) => v.vid === savedVid);
+      toast({
+        tone: "error",
+        title: "Could not create the vault",
+        message: (e instanceof Error ? e.message : String(e)) + (saved ? " The vault is saved: open it from your vault list and setup carries on." : ""),
+      });
     } finally {
       setBusy(false);
+      setStep(null);
     }
   }
 
@@ -289,7 +310,9 @@ function Create({ onDone, onBack }: { onDone: (vid: string) => void; onBack: () 
         : boardTemplate
           ? l2.identity
             ? "Through a contract on Tari Ootle: no server in the path, and only members can write to it. Each member needs a little Ootle TARI (about 0.01 per message; creating the board about 0.02), and the member addresses are public on Ootle. Slower: about 10 seconds per message."
-            : "Through a contract on Tari Ootle. Open the Ootle (L2) side of your wallet first: your Ootle account pays the fees."
+            : l2.error
+              ? `Through a contract on Tari Ootle. Your Ootle account could not be opened: ${l2.error}`
+              : "Through a contract on Tari Ootle. Opening your Ootle account, which pays the fees…"
           : "Through a contract on Tari Ootle. Not available yet: the contract is not published on this network."}>
         <Segmented value={carrier} onChange={(v) => setCarrier(v as "relay" | "ootle")} options={[{ value: "relay", label: "Relay server" }, { value: "ootle", label: "Ootle contract" }]} />
       </Field>
@@ -326,6 +349,7 @@ function Create({ onDone, onBack }: { onDone: (vid: string) => void; onBack: () 
       <Button loading={busy} disabled={!ok} onClick={() => void create()}>
         <ShieldCheck size={15} /> Create vault
       </Button>
+      {busy && step && <p className="text-sm text-zinc-500" aria-live="polite">{step}</p>}
     </div>
   );
 }
@@ -343,7 +367,8 @@ function BackTitle({ onBack, title }: { onBack: () => void; title: string }) {
 
 function Join({ link, onDone, onBack }: { link: Extract<VaultLink, { t: "invite" }>; onDone: (vid: string) => void; onBack: () => void }) {
   const toast = useToast();
-  const { wallet, l2 } = useStore();
+  const { wallet } = useStore();
+  const l2 = useOotleIdentity(!!link.board);
   const [me, setMe] = useState("");
   const [busy, setBusy] = useState(false);
   const [meta, setMeta] = useState<Awaited<ReturnType<typeof readVaultMeta>> | null>(null);
@@ -371,7 +396,7 @@ function Join({ link, onDone, onBack }: { link: Extract<VaultLink, { t: "invite"
     if (!meta || !wallet) return;
     setBusy(true);
     try {
-      if (link.board && !l2.identity) throw new Error("This vault runs on Ootle. Open the Ootle (L2) side of your wallet first.");
+      if (link.board && !l2.identity) throw new Error(l2.error ? `This vault runs on Ootle and your Ootle account could not be opened: ${l2.error}` : "Your Ootle account is still opening; try again in a moment.");
       if (!link.board) await claimMySlot(relayBase(), link.vid, slot, wallet);
       const stored: StoredVault = {
         vid: link.vid, label: link.label ?? `Vault ${link.vid.slice(0, 6)}`, network: meta.network, m: meta.m, n: meta.n,
@@ -418,26 +443,43 @@ function Join({ link, onDone, onBack }: { link: Extract<VaultLink, { t: "invite"
   );
 }
 
+/** Opens the wallet's Ootle account (derived from the same seed) when a screen needs it, instead of sending the user off to do it. */
+function useOotleIdentity(needed: boolean) {
+  const { l2, refreshL2 } = useStore();
+  useEffect(() => {
+    if (needed && !l2.identity && !l2.loading && !l2.error) refreshL2();
+  }, [needed, l2.identity, l2.loading, l2.error, refreshL2]);
+  return l2;
+}
+
 function Unlock({ vault, onBack, openSid }: { vault: StoredVault; onBack: () => void; openSid?: string }) {
-  const { wallet, l2 } = useStore();
+  const { wallet } = useStore();
+  const onOotle = vault.backend === "ootle";
+  const l2 = useOotleIdentity(onOotle);
   const [entry, setEntry] = useState<Unlocked | null>(() => getUnlocked(vault.vid) ?? null);
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
     if (entry || !wallet) return;
+    if (onOotle && !l2.identity) {
+      // Wait for the Ootle account; say so only if it could not be opened.
+      setError(l2.error ? `Could not open your Ootle account: ${l2.error}` : null);
+      return;
+    }
+    setError(null);
     let alive = true;
     unlockVault(vault, wallet, l2.identity ? { account: l2.identity.account } : null).then(
       (u) => alive && setEntry(u),
       (e) => alive && setError(e instanceof Error ? e.message : String(e)),
     );
     return () => { alive = false; };
-  }, [entry, wallet, vault, l2.identity]);
+  }, [entry, wallet, vault, onOotle, l2.identity, l2.error]);
 
   if (entry) return <VaultHome entry={entry} onBack={onBack} openSid={openSid} />;
   return (
     <div className="space-y-4">
       <BackTitle onBack={onBack} title={vault.label} />
-      {error ? <Note tone="warn">{error}</Note> : <Note>Opening the vault with your wallet…</Note>}
+      {error ? <Note tone="warn">{error}</Note> : <Note>{onOotle && !l2.identity ? "Opening your Ootle account…" : "Opening the vault with your wallet…"}</Note>}
     </div>
   );
 }

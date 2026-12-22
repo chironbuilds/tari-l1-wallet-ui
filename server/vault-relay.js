@@ -25,6 +25,7 @@
 //   key  r/<sid>/...       the receipt token whose hash is stored at r/<sid>/auth
 //   key  .../slot<i>/...   the token of member slot i (a member can only speak for itself)
 //   key  sweep|pay/<id>/cancel   refused: cancel is written as sweep/<id>/slot<i>/cancel
+//   key  keys/...          the creator's token (slot 0) only: sealed copies of the vault key
 //   any other key          any member token
 import crypto from "node:crypto";
 import fs from "node:fs";
@@ -138,6 +139,8 @@ export function createRelay({ dataDir, now = () => Date.now(), verifyMember } = 
     }
     const slot = slotOf(vault, token);
     if (slot < 0) return false;
+    // Sealed copies of the vault key are the creator's (slot 0) to publish; nobody else may get there first.
+    if (key.startsWith("keys/") && slot !== 0) return false;
     const named = SLOT_SEGMENT.exec(key);
     return !named || Number(named[1]) === slot;
   }

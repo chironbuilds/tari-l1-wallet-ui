@@ -398,6 +398,10 @@ try {
       await other.put("sweep/s1/proposal", "", { v: "first" });
       await real.put("sweep/s1/proposal", "", { v: "second" });
       check("board: the first entry for a key wins", JSON.stringify((await reader.items("sweep/", key))["sweep/s1/proposal"]) === JSON.stringify({ v: "first" }));
+      // a member racing the creator with a vault key copy of its own is ignored; the creator's later copy counts
+      await other.putRaw("keys/to-2", "", "from-member-1");
+      await real.putRaw("keys/to-2", "", "from-creator");
+      check("board: only the creator's vault key copy is read", (await reader.getRawItem("keys/to-2")) === "from-creator");
 
       // a write that timed out but landed is not written again, and counts as done
       const flaky = mk("bb".repeat(32), 1, wallets[1], { failAfterPut: true }); flaky.setKey(key);
@@ -651,7 +655,14 @@ try {
     // the vault key is encrypted to each address: another member cannot open it
     const r0 = new VaultRelay(base, vid, null);
     const vk = C.newSecretKey();
-    await M.publishVaultKey(wasm, r0, t0, adr, vk);
+    // A member racing the creator to hand member 1 a key of their own is refused by the relay.
+    const t2 = await M.claimMySlot(base, vid, 2, w[2]);
+    await expectThrow("a member other than the creator cannot write a vault key copy", () => r0.putRaw("keys/to-1", t2, JSON.stringify({ e: "00".repeat(32), c: "x" })));
+    const progress = [];
+    await M.publishVaultKey(wasm, r0, t0, adr, vk, (d) => progress.push(d));
+    const firstCopy = await r0.getRawItem("keys/to-1");
+    await M.publishVaultKey(wasm, r0, t0, adr, C.newSecretKey());
+    check("publishing again leaves existing copies alone (resume after an interruption)", (await r0.getRawItem("keys/to-1")) === firstCopy && progress.length === adr.length);
     check("a member opens their own copy of the vault key", (await M.fetchVaultKey(w[1], r0, 1)) === vk);
     check("another wallet cannot open a copy meant for someone else", (await M.fetchVaultKey(w[2], r0, 1)) === null);
     check("an outsider wallet cannot open it either", (await M.fetchVaultKey(new wasm.WasmWallet("esmeralda"), r0, 1)) === null);

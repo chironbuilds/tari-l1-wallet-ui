@@ -8,7 +8,7 @@ import { importSecretKey } from "./crypto";
 import { DkgError, readThresholdSetup, stepDkg, stepProof, type DkgProgress } from "./dkg";
 import { loadDkgState, loadShare, removeDkgState, saveDkgState, saveShare } from "./shares";
 import { bindSigner, deriveAudit, postMyProof, postMyPub, readSetup, type AuditKeys, type Setup, type VaultCtx } from "./flow";
-import { bindMessage, claimMySlot, fetchVaultKey, sign, spendKeyOf } from "./membership";
+import { bindMessage, claimMySlot, fetchVaultKey, publishVaultKey, sign, spendKeyOf } from "./membership";
 import { DEFAULT_RELAY, VaultRelay, readVaultMeta, type VaultMeta } from "./relay";
 import { OotleVaultRelay } from "./ootleBoard";
 import { L1_NETWORK_BYTE, VAULT_BOARD_TEMPLATE, ootleBoardChain, readBoard } from "./ootleChain";
@@ -53,6 +53,8 @@ export interface Unlocked {
   progress?: DkgProgress;
   /** Threshold vaults: members whose page is running the multisig setup, so is probably an older build. */
   staleSlots?: number[];
+  /** The creator has checked that every member's copy of the vault key is published (this session). */
+  keysPublished?: boolean;
   /** Set when key generation failed; the vault must not be used. */
   failed?: { message: string; slots: number[] };
 }
@@ -176,6 +178,12 @@ export async function refreshSetup(entry: Unlocked): Promise<Setup> {
     entry.sealingKey = key;
   }
   const meta = await entry.relay.meta();
+  // The creator finishes handing out the vault key if creating the vault was interrupted part way (its own copy
+  // is written first, which is how it got the key back). Copies already there are not touched.
+  if (vault.slot === 0 && entry.sealingKey && !entry.keysPublished) {
+    await publishVaultKey(wasm, entry.relay, entry.token, meta.addresses, entry.sealingKey);
+    entry.keysPublished = true;
+  }
   if (vault.threshold) {
     // As for a multisig vault, the audit key pair comes from the sealing key so every member computes the same one.
     if (meta.audit && !entry.audit && entry.sealingKey) entry.audit = deriveAudit(wasm, vault.network, vault.vid, entry.sealingKey);

@@ -45,7 +45,9 @@ export async function claimMySlot(base: string, vid: string, slot: number, walle
 }
 
 const keyContext = (vid: string, slot: number) => `vault:${vid}:to:${slot}`;
-const keyItem = (slot: number) => `keys/to-${slot}`;
+/** Only the creator (slot 0) may write under this prefix: the relay refuses anyone else and the Ootle client ignores them. */
+export const KEY_PREFIX = "keys/";
+const keyItem = (slot: number) => `${KEY_PREFIX}to-${slot}`;
 const aesFromShared = (sharedHex: string) => importSecretKey(bytesToB64u(hexToBytes(sharedHex)));
 
 /**
@@ -58,8 +60,14 @@ export async function publishVaultKey(
   token: string,
   addresses: string[],
   vaultKey: string,
+  onProgress?: (done: number, of: number) => void,
 ): Promise<void> {
+  // Copies already there are left alone, so this resumes an interrupted publish. The creator's own copy goes
+  // first: once it has landed, a reload can always recover the key and finish the rest.
+  const present = new Set(Object.keys(await relay.rawItems(KEY_PREFIX).catch(() => ({}))));
   for (let slot = 0; slot < addresses.length; slot++) {
+    onProgress?.(slot, addresses.length);
+    if (present.has(keyItem(slot))) continue;
     const wrapped = JSON.parse(wasm.vaultWrapSecret(addresses[slot], keyContext(relay.vid, slot))) as { ephemeralPubHex: string; sharedHex: string };
     const blob = await seal(await aesFromShared(wrapped.sharedHex), `${relay.vid}|${keyItem(slot)}`, { k: vaultKey });
     await relay.putRaw(keyItem(slot), token, JSON.stringify({ e: wrapped.ephemeralPubHex, c: blob }));
