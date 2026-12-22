@@ -470,7 +470,12 @@ export interface AdvanceOptions {
 export async function resolveDeposit(ctx: VaultCtx, depositId: string): Promise<Deposit | null> {
   if (!depositId.startsWith("chg-")) return ctx.relay.get<Deposit>(`dep/${depositId}`);
   const parent = await readSweep(ctx, depositId.slice(4));
-  return parent ? changeDepositOf(ctx, parent) : null;
+  const derived = parent ? changeDepositOf(ctx, parent) : null;
+  if (derived) return derived;
+  // The payment's records are gone (relay data lost, a new board): a backup restore puts the change back as
+  // an ordinary deposit record. Like any deposit record it is checked against the chain when spent.
+  const restored = await ctx.relay.get<Deposit>(`dep/${depositId}`);
+  return restored && restored.id === depositId ? restored : null;
 }
 
 /** The change of a payment as a new vault deposit; only once that payment was accepted by the network. */

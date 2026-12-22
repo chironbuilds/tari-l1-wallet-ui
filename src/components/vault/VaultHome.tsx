@@ -189,7 +189,11 @@ function Ready({ entry, onBack, openSid }: { entry: Unlocked; onBack: () => void
       list.sort((a, b) => b.createdAt - a.createdAt);
       // The change of a payment the network accepted is a new deposit the vault can spend.
       const changes = list.map((p) => (p.sweep ? changeDepositOf(ctx, p.sweep) : null)).filter((x): x is Deposit => !!x);
-      setDeposits([...d, ...changes]);
+      // A change record put back from a backup (dep/chg-<sid>) is the same deposit; the one computed from the
+      // payment itself wins whenever that payment is still readable.
+      const byId = new Map<string, Deposit>();
+      for (const x of [...d, ...changes]) byId.set(x.id, x);
+      setDeposits([...byId.values()]);
       setPayments(list);
       setLoaded(true);
     },
@@ -272,7 +276,9 @@ function BackupCard({ entry, deposits, onSaved }: { entry: Unlocked; deposits: D
       const file = await createBackup(entry.wallet, index, {
         vid: vault.vid, network: vault.network, m: vault.m, n: vault.n, slot: vault.slot, label: vault.label, me: vault.me,
         createdAt: vault.createdAt, sealingKey: entry.sealingKey, record: entry.ctx?.setup.record ?? null,
-        deposits: deposits.filter((d) => !d.id.startsWith("chg-")),
+        // Change is included: it can be recomputed only while the payment's records are on the relay or
+        // board, and this file has to outlive both.
+        deposits,
         ...(vault.backend === "ootle" && vault.board ? { backend: "ootle" as const, board: vault.board } : {}),
         ...(vault.threshold ? { share: (await loadShare(entry.wallet, vault.vid)) ?? undefined } : {}),
       });

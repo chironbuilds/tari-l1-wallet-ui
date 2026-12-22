@@ -85,5 +85,15 @@ export async function openBackup(wallet: Wallet, text: string): Promise<BackupCo
   if (content.sealingKey !== null && (typeof content.sealingKey !== "string" || b64uToBytes(content.sealingKey).length !== 32)) {
     throw new Error("This backup is not valid.");
   }
+  // Deposit ids become record keys on restore (dep/<id>), so they must be exactly what the wallet makes:
+  // random hex, or chg-<payment id> for change.
+  const okDeposit = (d: Partial<Deposit> | null) =>
+    !!d && typeof d.id === "string" && /^(?:chg-)?[0-9a-f]{8,64}$/.test(d.id) &&
+    typeof d.outputJson === "string" && d.outputJson.length < 64 * 1024 &&
+    typeof d.inputMaskHex === "string" && /^[0-9a-f]{64}$/.test(d.inputMaskHex) &&
+    typeof d.valueMicro === "string" && /^\d{1,20}$/.test(d.valueMicro) && Number.isFinite(d.fundedAt);
+  if (!Array.isArray(content.deposits) || content.deposits.length > 10_000 || !content.deposits.every(okDeposit)) {
+    throw new Error("This backup is not valid.");
+  }
   return content;
 }

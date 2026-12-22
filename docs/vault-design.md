@@ -308,7 +308,7 @@ No funds are exposed by any of this, and nothing can be spent without m signatur
 
 **Squatting.** Only the creator (slot 0) may write `keys/to-<n>`: the relay refuses anyone else, and on an Ootle board the client ignores such entries from other slots. Without this rule a member could hand another member a different `K` first, which stalls setup with nobody to blame and gives the victim a different audit key. A claimed member can still fill a vault's 600-item budget. That only stalls; the creator can notice and start a new vault.
 
-**Losing the relay's data.** The funds stay on chain, but the deposit record (the input mask) lives only on the relay. The funder can re-derive their own; other members cannot. Not fixed. The relay also drops a vault after 90 idle days.
+**Losing the relay's or board's data.** The funds stay on chain, but a deposit can only be spent with its record (the input mask). The relay drops a vault after 90 idle days, and an Ootle network reset wipes boards. Each member's encrypted backup (section 17) holds the vault key, the policy record and every deposit record, including change: change is otherwise recomputed from the payment's own records, which go with the relay or board. Restoring a backup puts the deposit records back, and change put back that way is used whenever the payment it came from can no longer be read. A threshold member's share also lives only in the browser and the backup.
 
 ## 10. Relation to RFC-8001 and RFC-0204
 

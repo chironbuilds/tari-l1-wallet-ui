@@ -601,7 +601,7 @@ try {
   {
     const g = await formGroup(2, 3);
     const me = g.wallets[0], other = g.wallets[1];
-    const content = { vid: g.vid, network: "esmeralda", m: 2, n: 3, slot: 0, label: "Team", me: "Alex", createdAt: 1, sealingKey: g.vaultKey, record: g.setup.record, deposits: [{ id: "aa", outputJson: "{}", inputMaskHex: "11".repeat(32), valueMicro: "5", fundedAt: 1 }] };
+    const content = { vid: g.vid, network: "esmeralda", m: 2, n: 3, slot: 0, label: "Team", me: "Alex", createdAt: 1, sealingKey: g.vaultKey, record: g.setup.record, deposits: [{ id: "aa".repeat(8), outputJson: "{}", inputMaskHex: "11".repeat(32), valueMicro: "5", fundedAt: 1 }, { id: "chg-" + "bb".repeat(8), outputJson: "{}", inputMaskHex: "22".repeat(32), valueMicro: "7", fundedAt: 2, note: "change" }] };
     const file = await B.createBackup(me, 7, content);
     const back = await B.openBackup(me, file);
     check("backup: the same wallet gets back exactly what was saved", JSON.stringify(back) === JSON.stringify(content));
@@ -613,6 +613,11 @@ try {
     await expectThrow("backup: a changed name is refused", () => B.openBackup(me, JSON.stringify({ ...f, id: "00".repeat(32) })));
     await expectThrow("backup: not a backup", () => B.openBackup(me, "{}"));
     await expectThrow("backup: not json", () => B.openBackup(me, "hello"));
+    for (const [what, bad] of [["a deposit id that is a path", "../slot1/x"], ["a deposit id with a slash", "chg-aa/slot1"], ["a short deposit id", "aa"]]) {
+      const forged = await B.createBackup(me, 7, { ...content, deposits: [{ ...content.deposits[0], id: bad }] });
+      await expectThrow(`backup: ${what} is refused`, () => B.openBackup(me, forged));
+    }
+    await expectThrow("backup: a deposit without a valid mask is refused", async () => B.openBackup(me, await B.createBackup(me, 7, { ...content, deposits: [{ ...content.deposits[0], inputMaskHex: "zz" }] })));
     const again = await B.createBackup(me, 7, content);
     check("backup: two backups of the same data differ (fresh nonce)", again !== file);
     check("backup: the key and the name are different wallets', different numbers'", me.vaultBackupKey(0) !== me.vaultBackupKey(1) && me.vaultBackupKey(0) !== other.vaultBackupKey(0));
@@ -798,6 +803,19 @@ try {
     const c0 = ctxOf(0);
     const resolved = await flow.resolveDeposit(c0, 'chg-' + pid);
     check('change deposit resolves by id', resolved && resolved.inputMaskHex === ch.inputMaskHex);
+    // The payment's records are lost (relay data gone, a new board) but a backup put the change back as a
+    // record: it still resolves. Without that record it does not.
+    {
+      const hide = (k) => k.startsWith(`sweep/${pid}`) || k.startsWith(`pay/${pid}`) || k.startsWith(`r/${pid}`);
+      const blind = Object.create(c0.relay);
+      blind.transportGet = async (k) => (hide(k) ? null : c0.relay.transportGet(k));
+      blind.transportList = async (p) => { const r = await c0.relay.transportList(p); for (const k of Object.keys(r.items)) if (hide(k)) { delete r.items[k]; delete r.times[k]; } return r; };
+      const lost = { ...c0, relay: blind };
+      check('without its payment records, change does not resolve from nothing', (await flow.resolveDeposit(lost, 'chg-' + pid)) === null);
+      await c0.relay.put(`dep/chg-${pid}`, c0.token, ch);
+      const back = await flow.resolveDeposit(lost, 'chg-' + pid);
+      check('change put back from a backup resolves once the payment records are gone', back && back.inputMaskHex === ch.inputMaskHex && back.valueMicro === ch.valueMicro);
+    }
     const { pid: pid2, link: link2 } = await (async () => {
       const r = await flow.createPaymentRequest(c0, { deposit: resolved, recipient: rcp2.getAddress().toBase58(), amountMicro: BigInt(resolved.valueMicro) - 1000n, feeMicro: 1000n });
       await flow.joinPayment(ctxOf(0), r.pid); await new Promise((q) => setTimeout(q, 5)); await flow.joinPayment(ctxOf(1), r.pid);
