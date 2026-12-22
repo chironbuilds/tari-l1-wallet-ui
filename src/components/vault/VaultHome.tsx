@@ -12,6 +12,9 @@ import {
 import { refreshSetup, wasm, type Unlocked } from "../../lib/vault/runtime";
 import { linkUrl } from "../../lib/vault/links";
 import { PaymentCard } from "./PaymentCard";
+import { createBackup } from "../../lib/vault/backup";
+import { loadShare } from "../../lib/vault/shares";
+import { loadVaults, saveVault } from "../../lib/vault/storage";
 import { AuditLedger, encodeAuditPackage } from "./AuditLedger";
 import { Note, Step, usePoll } from "./shared";
 
@@ -51,7 +54,14 @@ export function VaultHome({ entry, onBack, openSid }: { entry: Unlocked; onBack:
       </div>
     );
   }
-  if (!entry.ctx) return <SettingUp entry={entry} setup={setup!} onBack={onBack} />;
+  if (!entry.ctx) {
+    return (
+      <>
+        <SettingUp entry={entry} setup={setup!} onBack={onBack} />
+        {error && <div className="mt-4"><Note tone="warn">{error}</Note></div>}
+      </>
+    );
+  }
   return <Ready entry={entry} onBack={onBack} openSid={openSid} />;
 }
 
@@ -62,7 +72,7 @@ function Header({ vault, onBack, badge }: { vault: Unlocked["vault"]; onBack: ()
         <ArrowLeft size={16} />
       </button>
       <h2 className="min-w-0 flex-1 truncate text-lg font-bold text-[var(--tari-text)]">{vault.label}</h2>
-      <Badge tone="violet">{vault.m} of {vault.n}</Badge>
+      <Badge tone="violet">{vault.m} of {vault.n}{vault.threshold ? " · threshold" : ""}</Badge>
       {badge}
     </div>
   );
@@ -70,8 +80,56 @@ function Header({ vault, onBack, badge }: { vault: Unlocked["vault"]; onBack: ()
 
 // ---------------------------------------------------------------------------------------------
 
+/** Key setup for a threshold vault: the members generate one shared key together. */
+function SettingUpThreshold({ entry, onBack }: { entry: Unlocked; onBack: () => void }) {
+  const { vault } = entry;
+  const stage = entry.progress?.stage ?? "round1";
+  const rank = { round1: 0, round2: 1, confirm: 2, proofs: 3, done: 4 }[stage];
+  const link = linkUrl(window.location.origin, { t: "invite", vid: vault.vid });
+  const failed = entry.failed;
+  const who = (failed?.slots ?? []).map((s) => `member ${s + 1}`).join(", ");
+  return (
+    <div className="space-y-5">
+      <Header vault={vault} onBack={onBack} badge={<Badge tone={failed ? "red" : "amber"}>{failed ? "Failed" : "Setting up"}</Badge>} />
+      <ol className="space-y-2">
+        <Step done>Your wallet is a member</Step>
+        <Step done={rank > 0} active={rank === 0}>Everyone opens the vault{entry.progress && rank === 0 ? ` (${entry.progress.have} of ${entry.progress.of})` : ""}</Step>
+        <Step done={rank > 1} active={rank === 1}>Members exchange their parts of the key{entry.progress && rank === 1 ? ` (${entry.progress.have} of ${entry.progress.of})` : ""}</Step>
+        <Step done={rank > 2} active={rank === 2}>Every member confirms they computed the same key{entry.progress && rank === 2 ? ` (${entry.progress.have} of ${entry.progress.of})` : ""}</Step>
+        <Step done={rank > 3} active={rank === 3}>Shares are proven and sealed{entry.progress && rank === 3 ? ` (${entry.progress.have} of ${entry.progress.of})` : ""}</Step>
+      </ol>
+      {failed && (
+        <Note tone="danger">
+          {failed.message}{who ? ` The problem points at ${who}.` : ""} Do not put funds in this vault. Start again with a new vault.
+        </Note>
+      )}
+      {!failed && rank === 0 && (
+        <div className="space-y-2">
+          <p className="text-sm text-zinc-500">Every member must open this link with their own wallet and keep this page open until the key is ready:</p>
+          <div className="flex items-center gap-2 rounded-xl border p-2.5" style={{ borderColor: "var(--tari-border)" }}>
+            <input readOnly value={link} className="min-w-0 flex-1 truncate bg-transparent font-mono text-[11px] text-zinc-500 outline-none" onFocus={(e) => e.currentTarget.select()} />
+            <CopyButton text={link} />
+          </div>
+        </div>
+      )}
+      {!failed && entry.staleSlots && entry.staleSlots.length > 0 && (
+        <Note tone="warn">
+          {entry.staleSlots.map((s) => `Member ${s + 1}`).join(", ")} opened this vault with an older version of the wallet. Ask them to reload the page (or clear the site's cache) and open the vault again; setup carries on from where it stopped.
+        </Note>
+      )}
+      {!failed && entry.progress && entry.progress.waitingOn.length > 0 && (
+        <p className="text-sm text-zinc-500">
+          Waiting for {entry.progress.waitingOn.filter((s) => s !== vault.slot).map((s) => `member ${s + 1}`).join(", ") || "the others"}. They need to open the vault link with their own wallet and keep the page open.
+        </p>
+      )}
+      {!failed && <Note>Keep this page open until setup finishes. If it is reloaded now, the key setup cannot resume and the vault must be created again.</Note>}
+    </div>
+  );
+}
+
 function SettingUp({ entry, setup, onBack }: { entry: Unlocked; setup: Setup; onBack: () => void }) {
   const { vault } = entry;
+  if (vault.threshold) return <SettingUpThreshold entry={entry} onBack={onBack} />;
   const allJoined = setup.joined === vault.n;
   const myProof = setup.proofSlots.includes(vault.slot);
   const link = linkUrl(window.location.origin, { t: "invite", vid: vault.vid });
@@ -122,6 +180,7 @@ function Ready({ entry, onBack, openSid }: { entry: Unlocked; onBack: () => void
   const [open, setOpen] = useState<string | null>(openSid ?? null);
   const [mode, setMode] = useState<"home" | "fund" | "pay">("home");
   const [loaded, setLoaded] = useState(false);
+  const [, bump] = useState(0);
 
   usePoll(
     async () => {
@@ -165,11 +224,16 @@ function Ready({ entry, onBack, openSid }: { entry: Unlocked; onBack: () => void
         ))}
       </Card>
 
+      <BackupCard entry={entry} deposits={deposits} onSaved={() => bump((x) => x + 1)} />
+      {vault.threshold && !entry.vault.backedUp && (
+        <Note tone="warn">Download a backup before you add funds. Your share of this vault's key exists only in this browser until you do.</Note>
+      )}
+
       {ctx.audit && <AuditCard audit={ctx.audit} record={ctx.setup.record!} createdAt={vault.createdAt} />}
 
       {mode === "home" && (
         <div className="flex flex-wrap gap-2.5">
-          <Button onClick={() => setMode("fund")}><Coins size={15} /> Add funds</Button>
+          <Button disabled={!!vault.threshold && !entry.vault.backedUp} onClick={() => setMode("fund")}><Coins size={15} /> Add funds</Button>
           <Button variant="outline" disabled={free.length === 0} onClick={() => setMode("pay")}><Send size={15} /> New payment</Button>
         </div>
       )}
@@ -192,6 +256,55 @@ function Ready({ entry, onBack, openSid }: { entry: Unlocked; onBack: () => void
         ))}
       </div>
     </div>
+  );
+}
+
+function BackupCard({ entry, deposits, onSaved }: { entry: Unlocked; deposits: Deposit[]; onSaved?: () => void }) {
+  const toast = useToast();
+  const [busy, setBusy] = useState(false);
+  async function download() {
+    setBusy(true);
+    try {
+      const { vault } = entry;
+      const all = loadVaults();
+      const index = vault.backupIndex ?? all.reduce((a, v) => Math.max(a, (v.backupIndex ?? -1) + 1), 0);
+      if (vault.backupIndex === undefined) saveVault({ ...vault, backupIndex: index });
+      const file = await createBackup(entry.wallet, index, {
+        vid: vault.vid, network: vault.network, m: vault.m, n: vault.n, slot: vault.slot, label: vault.label, me: vault.me,
+        createdAt: vault.createdAt, sealingKey: entry.sealingKey, record: entry.ctx?.setup.record ?? null,
+        deposits: deposits.filter((d) => !d.id.startsWith("chg-")),
+        ...(vault.backend === "ootle" && vault.board ? { backend: "ootle" as const, board: vault.board } : {}),
+        ...(vault.threshold ? { share: (await loadShare(entry.wallet, vault.vid)) ?? undefined } : {}),
+      });
+      if (vault.threshold) {
+        if (!(await loadShare(entry.wallet, vault.vid))) throw new Error("This wallet has no share for the vault to back up.");
+        saveVault({ ...entry.vault, backupIndex: index, backedUp: true });
+        entry.vault = { ...entry.vault, backupIndex: index, backedUp: true };
+        onSaved?.();
+      }
+      const url = URL.createObjectURL(new Blob([file], { type: "application/json" }));
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = `vault-backup-${vault.vid.slice(0, 8)}.json`;
+      a.click();
+      URL.revokeObjectURL(url);
+      toast({ tone: "success", title: "Backup saved", message: "Keep the file. It opens only with this wallet's recovery phrase." });
+    } catch (e) {
+      toast({ tone: "error", title: "Could not make the backup", message: e instanceof Error ? e.message : String(e) });
+    } finally {
+      setBusy(false);
+    }
+  }
+  return (
+    <Card className="space-y-2 p-4">
+      <p className="text-xs font-semibold tracking-wider text-zinc-500 uppercase">Backup</p>
+      <p className="text-xs text-zinc-500">
+        If you lose this browser and the server loses this vault, deposits cannot be spent without their records. The backup file holds them,
+        encrypted so that only your wallet's recovery phrase opens it. Make a new one after you add funds.
+        {entry.vault.threshold && " In a threshold vault the file also holds your share of the key, which cannot be recomputed from your recovery phrase: without this file and this browser, you are out of the vault."}
+      </p>
+      <Button variant="outline" loading={busy} onClick={() => void download()}>Download a backup</Button>
+    </Card>
   );
 }
 

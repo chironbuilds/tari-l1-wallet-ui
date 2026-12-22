@@ -11,6 +11,17 @@ export interface StoredVault {
   slot: number;
   /** The member's own display name in this vault. */
   me: string;
+  /** Which seed-derived backup number this vault's backup file uses (see backup.ts). */
+  backupIndex?: number;
+  /** A threshold vault (docs section 18): the signing key is a share from a key generation, kept sealed beside this entry. */
+  threshold?: boolean;
+  /** Set once the member has downloaded a backup that carries their share. A threshold vault stays closed to spending until then. */
+  backedUp?: boolean;
+  /** "ootle": the vault's messages go through a VaultBoard contract (component_<vid>) instead of the relay server. */
+  backend?: "ootle";
+  /** For an Ootle vault, the board's component address. The vault id is the vault's own and does not change if
+   *  the vault moves to another board. */
+  board?: string;
   createdAt: number;
 }
 

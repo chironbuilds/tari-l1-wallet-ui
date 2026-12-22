@@ -78,6 +78,211 @@ export class WasmBurnBuilder {
 if (Symbol.dispose) WasmBurnBuilder.prototype[Symbol.dispose] = WasmBurnBuilder.prototype.free;
 
 /**
+ * One member's side of the key generation.
+ */
+export class WasmDkg {
+    static __wrap(ptr) {
+        const obj = Object.create(WasmDkg.prototype);
+        obj.__wbg_ptr = ptr;
+        WasmDkgFinalization.register(obj, obj.__wbg_ptr, obj);
+        return obj;
+    }
+    __destroy_into_raw() {
+        const ptr = this.__wbg_ptr;
+        this.__wbg_ptr = 0;
+        WasmDkgFinalization.unregister(this);
+        return ptr;
+    }
+    free() {
+        const ptr = this.__destroy_into_raw();
+        wasm.__wbg_wasmdkg_free(ptr, 0);
+    }
+    /**
+     * The secret share (hex), to be stored encrypted and backed up. Only after `finish`.
+     * @returns {string}
+     */
+    exportShare() {
+        let deferred2_0;
+        let deferred2_1;
+        try {
+            const ret = wasm.wasmdkg_exportShare(this.__wbg_ptr);
+            var ptr1 = ret[0];
+            var len1 = ret[1];
+            if (ret[3]) {
+                ptr1 = 0; len1 = 0;
+                throw takeFromExternrefTable0(ret[2]);
+            }
+            deferred2_0 = ptr1;
+            deferred2_1 = len1;
+            return getStringFromWasm0(ptr1, len1);
+        } finally {
+            wasm.__wbindgen_free(deferred2_0, deferred2_1, 1);
+        }
+    }
+    /**
+     * The state needed to carry on after a page reload (hex and JSON; **secret**: store it sealed, as a
+     * share would be). Not available once the key is finished (the share is exported instead).
+     * @returns {string}
+     */
+    exportState() {
+        let deferred2_0;
+        let deferred2_1;
+        try {
+            const ret = wasm.wasmdkg_exportState(this.__wbg_ptr);
+            var ptr1 = ret[0];
+            var len1 = ret[1];
+            if (ret[3]) {
+                ptr1 = 0; len1 = 0;
+                throw takeFromExternrefTable0(ret[2]);
+            }
+            deferred2_0 = ptr1;
+            deferred2_1 = len1;
+            return getStringFromWasm0(ptr1, len1);
+        } finally {
+            wasm.__wbindgen_free(deferred2_0, deferred2_1, 1);
+        }
+    }
+    /**
+     * Takes everyone else's round 1 packages and the round 2 packages addressed to this member
+     * (both as `{"<sender identifier>": hex}`). Checks every share against its sender's commitments and
+     * every proof of possession. On success returns the public result as
+     * `{"groupKeyHex": ..., "sharesHex": [public share of identifier 1, 2, ...]}`; the secret share stays
+     * inside this object. On failure the error names the member whose package was bad.
+     * @param {string} round1_json
+     * @param {string} round2_json
+     * @returns {string}
+     */
+    finish(round1_json, round2_json) {
+        let deferred4_0;
+        let deferred4_1;
+        try {
+            const ptr0 = passStringToWasm0(round1_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            const len0 = WASM_VECTOR_LEN;
+            const ptr1 = passStringToWasm0(round2_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            const len1 = WASM_VECTOR_LEN;
+            const ret = wasm.wasmdkg_finish(this.__wbg_ptr, ptr0, len0, ptr1, len1);
+            var ptr3 = ret[0];
+            var len3 = ret[1];
+            if (ret[3]) {
+                ptr3 = 0; len3 = 0;
+                throw takeFromExternrefTable0(ret[2]);
+            }
+            deferred4_0 = ptr3;
+            deferred4_1 = len3;
+            return getStringFromWasm0(ptr3, len3);
+        } finally {
+            wasm.__wbindgen_free(deferred4_0, deferred4_1, 1);
+        }
+    }
+    /**
+     * Restores a member's key generation from `exportState`.
+     * @param {string} state
+     * @returns {WasmDkg}
+     */
+    static fromState(state) {
+        const ptr0 = passStringToWasm0(state, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ret = wasm.wasmdkg_fromState(ptr0, len0);
+        if (ret[2]) {
+            throw takeFromExternrefTable0(ret[1]);
+        }
+        return WasmDkg.__wrap(ret[0]);
+    }
+    /**
+     * @returns {string}
+     */
+    get network() {
+        let deferred1_0;
+        let deferred1_1;
+        try {
+            const ret = wasm.wasmdkg_network(this.__wbg_ptr);
+            deferred1_0 = ret[0];
+            deferred1_1 = ret[1];
+            return getStringFromWasm0(ret[0], ret[1]);
+        } finally {
+            wasm.__wbindgen_free(deferred1_0, deferred1_1, 1);
+        }
+    }
+    /**
+     * `identifier` is this member's slot + 1.
+     * @param {string} network
+     * @param {number} identifier
+     * @param {number} n
+     * @param {number} m
+     */
+    constructor(network, identifier, n, m) {
+        const ptr0 = passStringToWasm0(network, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ret = wasm.wasmdkg_new(ptr0, len0, identifier, n, m);
+        if (ret[2]) {
+            throw takeFromExternrefTable0(ret[1]);
+        }
+        this.__wbg_ptr = ret[0];
+        WasmDkgFinalization.register(this, this.__wbg_ptr, this);
+        return this;
+    }
+    /**
+     * This member's public round 1 package (hex), to be broadcast.
+     * @returns {string}
+     */
+    round1Package() {
+        let deferred1_0;
+        let deferred1_1;
+        try {
+            const ret = wasm.wasmdkg_round1Package(this.__wbg_ptr);
+            deferred1_0 = ret[0];
+            deferred1_1 = ret[1];
+            return getStringFromWasm0(ret[0], ret[1]);
+        } finally {
+            wasm.__wbindgen_free(deferred1_0, deferred1_1, 1);
+        }
+    }
+    /**
+     * Takes everyone else's round 1 packages as `{"<identifier>": hex}` and returns the round 2 packages as
+     * `{"<recipient identifier>": hex}`. Each must reach only its recipient, encrypted.
+     * @param {string} round1_json
+     * @returns {string}
+     */
+    round2(round1_json) {
+        let deferred3_0;
+        let deferred3_1;
+        try {
+            const ptr0 = passStringToWasm0(round1_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            const len0 = WASM_VECTOR_LEN;
+            const ret = wasm.wasmdkg_round2(this.__wbg_ptr, ptr0, len0);
+            var ptr2 = ret[0];
+            var len2 = ret[1];
+            if (ret[3]) {
+                ptr2 = 0; len2 = 0;
+                throw takeFromExternrefTable0(ret[2]);
+            }
+            deferred3_0 = ptr2;
+            deferred3_1 = len2;
+            return getStringFromWasm0(ptr2, len2);
+        } finally {
+            wasm.__wbindgen_free(deferred3_0, deferred3_1, 1);
+        }
+    }
+    /**
+     * The round 2 packages already produced (JSON as `round2` returns it), or an empty string.
+     * @returns {string}
+     */
+    round2Output() {
+        let deferred1_0;
+        let deferred1_1;
+        try {
+            const ret = wasm.wasmdkg_round2Output(this.__wbg_ptr);
+            deferred1_0 = ret[0];
+            deferred1_1 = ret[1];
+            return getStringFromWasm0(ret[0], ret[1]);
+        } finally {
+            wasm.__wbindgen_free(deferred1_0, deferred1_1, 1);
+        }
+    }
+}
+if (Symbol.dispose) WasmDkg.prototype[Symbol.dispose] = WasmDkg.prototype.free;
+
+/**
  * A pending GGBP-1 proof request, bound to one wallet, one origin and one challenge.
  *
  * Flow: `WasmWallet.ggbp1Request` → `addCandidate` for each spendable output → `prepare` (returns
@@ -1113,6 +1318,48 @@ export class WasmVaultAssembler {
         wasm.__wbg_wasmvaultassembler_free(ptr, 0);
     }
     /**
+     * Names the members whose partial signature does not verify, as a JSON array of policy member
+     * indexes (empty when all verify). Fails if the round itself does not verify. Public data only;
+     * it does not use or consume the one-time nonces, so it is safe to call after a failed `finalize`.
+     * @param {string} proposal_json
+     * @param {string} receipt_json
+     * @param {string} gates_json
+     * @param {string} partials_json
+     * @param {string} reveals_json
+     * @param {string} commitments_json
+     * @returns {string}
+     */
+    badPartials(proposal_json, receipt_json, gates_json, partials_json, reveals_json, commitments_json) {
+        let deferred8_0;
+        let deferred8_1;
+        try {
+            const ptr0 = passStringToWasm0(proposal_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            const len0 = WASM_VECTOR_LEN;
+            const ptr1 = passStringToWasm0(receipt_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            const len1 = WASM_VECTOR_LEN;
+            const ptr2 = passStringToWasm0(gates_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            const len2 = WASM_VECTOR_LEN;
+            const ptr3 = passStringToWasm0(partials_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            const len3 = WASM_VECTOR_LEN;
+            const ptr4 = passStringToWasm0(reveals_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            const len4 = WASM_VECTOR_LEN;
+            const ptr5 = passStringToWasm0(commitments_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            const len5 = WASM_VECTOR_LEN;
+            const ret = wasm.wasmvaultassembler_badPartials(this.__wbg_ptr, ptr0, len0, ptr1, len1, ptr2, len2, ptr3, len3, ptr4, len4, ptr5, len5);
+            var ptr7 = ret[0];
+            var len7 = ret[1];
+            if (ret[3]) {
+                ptr7 = 0; len7 = 0;
+                throw takeFromExternrefTable0(ret[2]);
+            }
+            deferred8_0 = ptr7;
+            deferred8_1 = len7;
+            return getStringFromWasm0(ptr7, len7);
+        } finally {
+            wasm.__wbindgen_free(deferred8_0, deferred8_1, 1);
+        }
+    }
+    /**
      * The new vault deposit created by a finished sweep's change output, as
      * `{outputJson, inputMaskHex, valueMicro}`, or nothing if the sweep had no change. The output
      * is verified to be locked to this policy and to open to the session's change terms.
@@ -1650,6 +1897,39 @@ export class WasmVaultSigner {
             return getStringFromWasm0(ptr2, len2);
         } finally {
             wasm.__wbindgen_free(deferred3_0, deferred3_1, 1);
+        }
+    }
+    /**
+     * A member's proof of possession for a threshold policy: signed with this signer's share over the
+     * threshold policy id, which covers the group key and every public share. `audit_key_hex` may be empty.
+     * @param {string} shares_json
+     * @param {number} threshold
+     * @param {string} group_key_hex
+     * @param {string} audit_key_hex
+     * @returns {string}
+     */
+    enrollmentProofThreshold(shares_json, threshold, group_key_hex, audit_key_hex) {
+        let deferred5_0;
+        let deferred5_1;
+        try {
+            const ptr0 = passStringToWasm0(shares_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            const len0 = WASM_VECTOR_LEN;
+            const ptr1 = passStringToWasm0(group_key_hex, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            const len1 = WASM_VECTOR_LEN;
+            const ptr2 = passStringToWasm0(audit_key_hex, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            const len2 = WASM_VECTOR_LEN;
+            const ret = wasm.wasmvaultsigner_enrollmentProofThreshold(this.__wbg_ptr, ptr0, len0, threshold, ptr1, len1, ptr2, len2);
+            var ptr4 = ret[0];
+            var len4 = ret[1];
+            if (ret[3]) {
+                ptr4 = 0; len4 = 0;
+                throw takeFromExternrefTable0(ret[2]);
+            }
+            deferred5_0 = ptr4;
+            deferred5_1 = len4;
+            return getStringFromWasm0(ptr4, len4);
+        } finally {
+            wasm.__wbindgen_free(deferred5_0, deferred5_1, 1);
         }
     }
     /**
@@ -2434,6 +2714,56 @@ export class WasmWallet {
         }
     }
     /**
+     * The public name of this wallet's `index`-th backup: a hash that links to neither the vault nor the
+     * address, so a stored backup cannot be tied to its owner by anyone who lacks the seed. A restoring
+     * wallet does not know its vault ids, so it tries index 0, 1, 2 until it finds none.
+     * @param {number} index
+     * @returns {string}
+     */
+    vaultBackupId(index) {
+        let deferred2_0;
+        let deferred2_1;
+        try {
+            const ret = wasm.wasmwallet_vaultBackupId(this.__wbg_ptr, index);
+            var ptr1 = ret[0];
+            var len1 = ret[1];
+            if (ret[3]) {
+                ptr1 = 0; len1 = 0;
+                throw takeFromExternrefTable0(ret[2]);
+            }
+            deferred2_0 = ptr1;
+            deferred2_1 = len1;
+            return getStringFromWasm0(ptr1, len1);
+        } finally {
+            wasm.__wbindgen_free(deferred2_0, deferred2_1, 1);
+        }
+    }
+    /**
+     * The key that encrypts this wallet's `index`-th vault backup. Derived from the seed with a
+     * one-way, domain-separated hash, so the same seed always gets the same key back, it is unrelated
+     * to every signing key, and it is never stored. Returns 32 bytes as hex.
+     * @param {number} index
+     * @returns {string}
+     */
+    vaultBackupKey(index) {
+        let deferred2_0;
+        let deferred2_1;
+        try {
+            const ret = wasm.wasmwallet_vaultBackupKey(this.__wbg_ptr, index);
+            var ptr1 = ret[0];
+            var len1 = ret[1];
+            if (ret[3]) {
+                ptr1 = 0; len1 = 0;
+                throw takeFromExternrefTable0(ret[2]);
+            }
+            deferred2_0 = ptr1;
+            deferred2_1 = len1;
+            return getStringFromWasm0(ptr1, len1);
+        } finally {
+            wasm.__wbindgen_free(deferred2_0, deferred2_1, 1);
+        }
+    }
+    /**
      * The member's relay write token for one vault (32 bytes, hex), calculated from the wallet seed
      * and the vault id. The relay stores only its hash, so it is never handed out and can always be
      * re-created from the seed.
@@ -3190,6 +3520,9 @@ export function __wbindgen_init_externref_table() {
 const WasmBurnBuilderFinalization = (typeof FinalizationRegistry === 'undefined')
     ? { register: () => {}, unregister: () => {} }
     : new FinalizationRegistry(ptr => wasm.__wbg_wasmburnbuilder_free(ptr, 1));
+const WasmDkgFinalization = (typeof FinalizationRegistry === 'undefined')
+    ? { register: () => {}, unregister: () => {} }
+    : new FinalizationRegistry(ptr => wasm.__wbg_wasmdkg_free(ptr, 1));
 const WasmGgbp1RequestFinalization = (typeof FinalizationRegistry === 'undefined')
     ? { register: () => {}, unregister: () => {} }
     : new FinalizationRegistry(ptr => wasm.__wbg_wasmggbp1request_free(ptr, 1));

@@ -1,0 +1,19 @@
+[workspace]
+[package]
+name = "vault_board"
+version = "0.2.0"
+edition = "2024"
+
+[dependencies]
+tari_template_lib = { path = "../../../../template_lib" }
+blake2 = { version = "0.10", default-features = false }
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
+
+[lib]
+crate-type = ["cdylib"]

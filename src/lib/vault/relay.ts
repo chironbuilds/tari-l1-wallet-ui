@@ -8,14 +8,32 @@ export class RelayError extends Error {
   }
 }
 
+const TIMEOUT_MS = 15_000;
+
+/**
+ * One request to the relay, with a time limit so a stalled connection cannot hang the page. A read is
+ * repeated (twice more, with a short pause) on a network failure or a 5xx answer; a write is never
+ * repeated here, because a write that did arrive would then be refused as already taken.
+ */
 async function call(base: string, path: string, init?: RequestInit): Promise<Response> {
-  let res: Response;
-  try {
-    res = await fetch(`${base}${path}`, init);
-  } catch {
-    throw new RelayError(0, "Cannot reach the vault relay. Check your connection and try again.");
+  const isRead = !init?.method || init.method === "GET";
+  const attempts = isRead ? 3 : 1;
+  let failure: unknown = null;
+  for (let attempt = 0; attempt < attempts; attempt++) {
+    if (attempt > 0) await new Promise((r) => setTimeout(r, 400 * attempt));
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), TIMEOUT_MS);
+    try {
+      const res = await fetch(`${base}${path}`, { ...init, signal: controller.signal });
+      if (res.status >= 500 && attempt + 1 < attempts) { failure = res.status; continue; }
+      return res;
+    } catch (e) {
+      failure = e;
+    } finally {
+      clearTimeout(timer);
+    }
   }
-  return res;
+  throw new RelayError(0, "Cannot reach the vault relay. Check your connection and try again.");
 }
 
 async function json<T>(res: Response): Promise<T> {
@@ -32,13 +50,15 @@ export interface VaultMeta {
   addresses: string[];
   /** True when the vault carries an audit key (derived by the members from the sealing key). */
   audit?: boolean;
+  /** True for a threshold vault: its key comes from a distributed key generation (docs section 18). */
+  threshold?: boolean;
   claimed: boolean[];
 }
 
 /** Registers a vault by its members' addresses. No member secret is created or sent. */
 export async function createRelayVault(
   base: string,
-  params: { m: number; n: number; network: string; addresses: string[]; audit?: boolean },
+  params: { m: number; n: number; network: string; addresses: string[]; audit?: boolean; threshold?: boolean },
 ): Promise<string> {
   const res = await call(base, "/create", {
     method: "POST",
@@ -107,10 +127,30 @@ export class VaultRelay {
     return readVaultMeta(this.base, this.vid);
   }
 
-  async getRawItem(key: string): Promise<string | null> {
+  // The three transport operations. Everything above them (sealing, authentication of items, ordering) is
+  // the same whatever carries the messages, so a different carrier (see ootleBoard.ts) overrides only these.
+  protected async transportGet(key: string): Promise<string | null> {
     const res = await call(this.base, `/${this.vid}/item/${key}`);
     if (res.status === 404) return null;
     return (await json<{ value: string }>(res)).value;
+  }
+
+  /** Write once. False if the place was already taken by a different value. */
+  protected async transportPut(key: string, token: string, text: string): Promise<boolean> {
+    const res = await call(this.base, `/${this.vid}/item/${key}`, { method: "PUT", headers: { "x-slot-token": token }, body: text });
+    if (res.status === 409) return false;
+    await json(res);
+    return true;
+  }
+
+  protected async transportList(prefix: string): Promise<{ items: Record<string, string>; times: Record<string, number> }> {
+    const res = await call(this.base, `/${this.vid}/items?prefix=${encodeURIComponent(prefix)}`);
+    const body = await json<{ items: Record<string, string>; times?: Record<string, number> }>(res);
+    return { items: body.items, times: body.times ?? {} };
+  }
+
+  async getRawItem(key: string): Promise<string | null> {
+    return this.transportGet(key);
   }
 
   /** Write-once. Returns false if the slot was already taken by a different value. */
@@ -120,35 +160,29 @@ export class VaultRelay {
   }
 
   async putRaw(key: string, token: string, text: string): Promise<boolean> {
-    const res = await call(this.base, `/${this.vid}/item/${key}`, { method: "PUT", headers: { "x-slot-token": token }, body: text });
-    if (res.status === 409) return false;
-    await json(res);
-    return true;
+    return this.transportPut(key, token, text);
   }
 
   async get<T>(key: string, sealKeyArg: CryptoKey | null = null): Promise<T | null> {
     const sealKey = sealKeyArg ?? this.key;
-    const res = await call(this.base, `/${this.vid}/item/${key}`);
-    if (res.status === 404) return null;
-    const body = await json<{ value: string }>(res);
-    return open<T>(sealKey, this.aad(key), body.value);
+    const text = await this.transportGet(key);
+    if (text === null) return null;
+    return open<T>(sealKey, this.aad(key), text);
   }
 
   async rawItems(prefix: string): Promise<Record<string, string>> {
-    const res = await call(this.base, `/${this.vid}/items?prefix=${encodeURIComponent(prefix)}`);
-    return (await json<{ items: Record<string, string> }>(res)).items;
+    return (await this.transportList(prefix)).items;
   }
 
   /** Like `items`, plus the relay's own arrival time (ms) for each key. */
   async itemsTimed(prefix: string, sealKeyArg: CryptoKey | null = null): Promise<{ items: Record<string, unknown>; times: Record<string, number> }> {
     const sealKey = sealKeyArg ?? this.key;
-    const res = await call(this.base, `/${this.vid}/items?prefix=${encodeURIComponent(prefix)}`);
-    const body = await json<{ items: Record<string, string>; times?: Record<string, number> }>(res);
+    const body = await this.transportList(prefix);
     const items: Record<string, unknown> = {};
     for (const [k, v] of Object.entries(body.items)) {
       try { items[k] = await open(sealKey, this.aad(k), v); } catch { /* wrong key or tampered: ignore */ }
     }
-    return { items, times: body.times ?? {} };
+    return { items, times: body.times };
   }
 
   /** Decrypts every item under `prefix`. Items that fail authentication are dropped, never trusted. */

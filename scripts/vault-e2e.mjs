@@ -14,8 +14,8 @@ LIMITS.writesPerMinute = 1e9; LIMITS.readsPerMinute = 1e9; LIMITS.createPerHour 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const out = fs.mkdtempSync(path.join(os.tmpdir(), "vault-e2e-"));
 await build({
-  entryPoints: { flow: path.join(here, "../src/lib/vault/flow.ts"), relay: path.join(here, "../src/lib/vault/relay.ts"), crypto: path.join(here, "../src/lib/vault/crypto.ts"), membership: path.join(here, "../src/lib/vault/membership.ts"), audit: path.join(here, "../src/lib/vault/audit.ts") },
-  outdir: out, bundle: true, format: "esm", platform: "node", logLevel: "error", external: ["@chironbuilder/tari-l1-wasm"],
+  entryPoints: { flow: path.join(here, "../src/lib/vault/flow.ts"), relay: path.join(here, "../src/lib/vault/relay.ts"), crypto: path.join(here, "../src/lib/vault/crypto.ts"), membership: path.join(here, "../src/lib/vault/membership.ts"), audit: path.join(here, "../src/lib/vault/audit.ts"), backup: path.join(here, "../src/lib/vault/backup.ts"), dkg: path.join(here, "../src/lib/vault/dkg.ts"), ootleBoard: path.join(here, "../src/lib/vault/ootleBoard.ts"), ootleChain: path.join(here, "../src/lib/vault/ootleChain.ts") },
+  outdir: out, bundle: true, format: "esm", platform: "node", logLevel: "error", external: ["@chironbuilder/tari-l1-wasm", "@chironbuilder/ootle-sdk"],
 });
 const imp = (n) => import(pathToFileURL(path.join(out, `${n}.js`)).href);
 const flow = await imp("flow");
@@ -23,6 +23,101 @@ const { VaultRelay, createRelayVault } = await imp("relay");
 const C = await imp("crypto");
 const M = await imp("membership");
 const A = await imp("audit");
+const B = await imp("backup");
+const D = await imp("dkg");
+const OB = await imp("ootleBoard");
+
+// An in-memory stand-in for the VaultBoard contract (contracts/vault-board), with its rules: a binding needs the
+// member's L1 "bind" signature for this board, slot and generation; only bound keys write; a key that names a slot
+// only from that slot; entries numbered from 1. `lie` lets a test make it report things the real contract never
+// would, as a dishonest indexer could.
+function fakeBoard() {
+  const entries = [];
+  const used = { bytes: 0 };
+  const board = C.randomHex(32);
+  const lie = { state: null, entry: null };
+  let cfg = null;
+  const bindings = [];
+  const slotOf = (k) => bindings.findIndex((b) => b && b.key === k);
+  const setup = (vaultId, addresses) => {
+    cfg = { vaultId, addresses, members: addresses.map((x) => M.spendKeyOf(wasm, x)) };
+    bindings.length = 0;
+    for (const _ of addresses) bindings.push(null);
+  };
+  const state = () => {
+    const st = { board, vaultId: cfg.vaultId, meta: "{}", network: 38, members: [...cfg.members], bindings: bindings.map((x) => (x ? { ...x } : null)), count: entries.length };
+    return lie.state ? lie.state(st) : st;
+  };
+  const handle = (writer, { failAfterPut = false } = {}) => ({
+    writer,
+    async state() { return state(); },
+    async entry(seq) {
+      const e = entries[seq - 1];
+      if (!e) throw new Error("no such entry");
+      return lie.entry ? lie.entry({ ...e }) : { ...e };
+    },
+    async bind(slot, generation, nonceHex, signatureHex) {
+      if (slot >= bindings.length) throw new Error("no such slot");
+      const next = bindings[slot] ? bindings[slot].generation + 1 : 0;
+      if (generation !== next) throw new Error("wrong generation");
+      if (slotOf(writer) >= 0) throw new Error("this key is already bound");
+      if (!wasm.verifyVaultMember(cfg.addresses[slot], "bind", OB.ootleBindMessage(board, slot, generation, writer), nonceHex, signatureHex)) throw new Error("invalid binding signature");
+      bindings[slot] = { key: writer, generation, nonceHex, signatureHex };
+    },
+    async put(key, value) {
+      const slot = slotOf(writer);
+      if (slot < 0) throw new Error("not a bound member");
+      if (!/^[a-z0-9._/-]{1,96}$/.test(key) || key.includes("//") || key.startsWith("/") || key.endsWith("/")) throw new Error("invalid key");
+      const named = OB.namedSlot(key);
+      if (named === null) throw new Error("invalid key");
+      if (named !== undefined && named !== slot) throw new Error("that is another member's slot");
+      if (!value || value.length > 64 * 1024) throw new Error("value size");
+      entries.push({ seq: entries.length + 1, key, slot, value });
+      used.bytes += key.length + value.length;
+      if (failAfterPut) throw new Error("timed out (but the write landed)");
+    },
+  });
+  return { entries, used, board, lie, setup, handle, bindings };
+}
+// The real contract on Ootle Esmeralda (LIVE_BOARD=<publisher.json>): the publisher creates the board and funds one
+// fresh Ootle account per member. Their seeds are written next to publisher.json so leftover tTARI can be swept back.
+async function liveBoard(publisherPath) {
+  const sdk = await import("@chironbuilder/ootle-sdk");
+  const { TARI_RESOURCE_ADDRESS } = await import("@tari-project/ootle");
+  const CH = await imp("ootleChain");
+  sdk.configureOotleStorage(sdk.inMemoryAdapter());
+  const NET = "esmeralda";
+  const indexer = sdk.indexerUrlFor(sdk.toOotleNetwork(NET));
+  const template = CH.VAULT_BOARD_TEMPLATE[NET];
+  const payer = sdk.OotleAccount.fromSeed(sdk.fromHex(JSON.parse(fs.readFileSync(publisherPath, "utf8")).entropy), 0, NET);
+  const seedsFile = path.join(path.dirname(publisherPath), `live-member-seeds-${Date.now()}.json`);
+  const seeds = [];
+  const lb = { live: true, board: null, payer, indexer, template, CH, seedsFile, writes: 0 };
+  lb.setup = async (vid, addresses) => {
+    const members = addresses.map((a) => M.spendKeyOf(wasm, a));
+    const meta = JSON.stringify({ kind: "outruna-vault-board-v1", m: 0, n: addresses.length, network: NET, addresses, audit: true, threshold: true });
+    lb.board = await CH.createBoard(payer, indexer, template, { vaultId: vid, meta, network: CH.L1_NETWORK_BYTE[NET], members });
+    console.log("    live board", lb.board);
+  };
+  lb.handle = async () => {
+    const entropy = C.randomHex(16);
+    seeds.push(entropy);
+    fs.writeFileSync(seedsFile, JSON.stringify({ network: NET, seeds }, null, 1));
+    const acct = sdk.OotleAccount.fromSeed(sdk.fromHex(entropy), 0, NET);
+    await payer.send(await acct.getWalletAddress(), TARI_RESOURCE_ADDRESS, 1_000_000n);
+    const chain = await CH.ootleBoardChain(acct, indexer, lb.board, template);
+    const put = chain.put.bind(chain);
+    chain.put = async (k, v) => { lb.writes++; return put(k, v); };
+    return chain;
+  };
+  return lb;
+}
+
+const boardCfg = (board, vid, addresses, slot, wallet, meta) => [vid, null, {
+  meta, memberKeys: addresses.map((x) => M.spendKeyOf(wasm, x)), network: 38, slot,
+  verify: (a, p, msg, nonce, sig) => wasm.verifyVaultMember(a, p, msg, nonce, sig),
+  sign: wallet ? (message) => M.sign(wallet, "bind", message) : null,
+}];
 const wasm = createRequire(import.meta.url)(path.resolve(process.env.WASM_NODE_PKG));
 
 const PORT = 18091 + Math.floor(Math.random() * 500);
@@ -76,6 +171,54 @@ async function formGroup(m, n, labels, audit = false) {
   return { vid, key, members, setup, vaultKey, addresses, wallets, audit: auditKeys };
 }
 
+// A threshold vault: the key comes from the distributed key generation, nobody holds the group secret.
+async function formThresholdGroup(m, n, { tamper, audit = false, reload = false, board = null } = {}) {
+  const wallets = Array.from({ length: n }, () => new wasm.WasmWallet("esmeralda"));
+  const addresses = wallets.map(addressOf);
+  const verify = (a, p, msg, nonce, sig) => wasm.verifyVaultMember(a, p, msg, nonce, sig);
+  const vid = board ? C.randomHex(32) : await createRelayVault(base, { m, n, network: "esmeralda", addresses, threshold: true, ...(audit ? { audit: true } : {}) });
+  const members = [];
+  if (board) await board.setup(vid, addresses);
+  for (let slot = 0; slot < n; slot++) {
+    if (board) {
+      const writer = C.randomHex(32);
+      const relay = new OB.OotleVaultRelay(await board.handle(writer), ...boardCfg(board, vid, addresses, slot, wallets[slot], { m, n, network: "esmeralda", addresses, threshold: true, audit, claimed: [] }));
+      await relay.bindSlot((message) => M.sign(wallets[slot], "bind", message));
+      members.push({ slot, wallet: wallets[slot], token: "", relay, shareSigner: { current: null } });
+    } else {
+      const token = await M.claimMySlot(base, vid, slot, wallets[slot]);
+      members.push({ slot, wallet: wallets[slot], token, relay: new VaultRelay(base, vid, null), shareSigner: { current: null } });
+    }
+  }
+  const vaultKey = C.newSecretKey();
+  await M.publishVaultKey(wasm, members[0].relay, members[0].token, addresses, vaultKey);
+  for (const mem of members) mem.relay.setKey(await C.importSecretKey(await M.fetchVaultKey(mem.wallet, mem.relay, mem.slot)));
+  const auditKeys = audit ? flow.deriveAudit(wasm, "esmeralda", vid, vaultKey) : undefined;
+  for (const mem of members) {
+    mem.dkg = new wasm.WasmDkg("esmeralda", mem.slot + 1, n, m);
+    mem.params = { wasm, wallet: mem.wallet, relay: mem.relay, token: mem.token, vid, network: "esmeralda", m, n, slot: mem.slot, addresses, label: `member${mem.slot}`, auditPublicHex: auditKeys?.publicHex };
+  }
+  let last = [];
+  for (let round = 0; round < 12; round++) {
+    last = [];
+    for (const mem of members) {
+      // A page reload: the key generation is rebuilt from its saved state, as the wallet does from its sealed copy.
+      if (reload && !mem.shareSigner.current) mem.dkg = wasm.WasmDkg.fromState(mem.dkg.exportState());
+      last.push(await D.stepDkg(mem.params, mem.dkg, mem.shareSigner, async () => { if (!mem.shareSigner.current) mem.saved = mem.dkg.exportState(); }));
+    }
+    if (tamper && round === tamper.afterRound) await tamper.run({ vid, members });
+    if (last.every((x) => x.stage === "done")) break;
+  }
+  const setup = await D.readThresholdSetup({ wasm, relay: members[0].relay, vid, network: "esmeralda", m, n, addresses, auditPublicHex: auditKeys?.publicHex });
+  assert.ok(setup.record, "threshold policy record complete: " + JSON.stringify(last));
+  for (const mem of members) {
+    mem.signer = mem.shareSigner.current;
+    mem.setup = setup;
+    mem.myIndex = flow.bindSigner(mem.signer, setup, auditKeys?.secretHex);
+  }
+  return { vid, members, setup, vaultKey, addresses, wallets, audit: auditKeys };
+}
+
 function ctxFor(group, mem, m, n) {
   return {
     wasm, relay: mem.relay, vid: group.vid, network: "esmeralda", m, n, slot: mem.slot, token: mem.token,
@@ -84,8 +227,8 @@ function ctxFor(group, mem, m, n) {
   };
 }
 
-async function runSweep(m, n, quorumIdx, label) {
-  const g = await formGroup(m, n);
+async function runSweep(m, n, quorumIdx, label, threshold = false) {
+  const g = threshold ? await formThresholdGroup(m, n) : await formGroup(m, n);
   const funder = new wasm.WasmWallet("esmeralda");
   const dep = JSON.parse(funder.createVaultInput(g.setup.record, 5_000_000n));
   const deposit = await flow.postDeposit(g.members[0].relay, g.members[0].token, { outputJson: dep.outputJson, inputMaskHex: dep.inputMaskHex, valueMicro: "5000000", fundedAt: Date.now() });
@@ -121,10 +264,223 @@ async function runSweep(m, n, quorumIdx, label) {
   return { g, sid, link, view, deposit, ctxs, recipient, relayR };
 }
 
+async function boardPayment(board) {
+  const t0 = Date.now();
+  const lap = (what) => board.live && console.log(`    ${what}: ${((Date.now() - t0) / 1000).toFixed(0)} s, ${board.writes} writes`);
+  const g = await formThresholdGroup(2, 3, { board, audit: true });
+  check("board: key setup finishes through the contract mailbox", !!g.setup.record);
+  lap("key setup done");
+  const setupBytes = board.used?.bytes, setupEntries = board.entries?.length;
+  const funder = new wasm.WasmWallet("esmeralda");
+  const dep = JSON.parse(funder.createVaultInput(g.setup.record, 5_000_000n));
+  const deposit = await flow.postDeposit(g.members[0].relay, g.members[0].token, { outputJson: dep.outputJson, inputMaskHex: dep.inputMaskHex, valueMicro: "5000000", fundedAt: Date.now() });
+  const recipient = new wasm.WasmWallet("esmeralda");
+  const quorum = [0, 2];
+  const ctxs = new Map(g.members.map((mem) => [mem.myIndex, ctxFor(g, mem, 2, 3)]));
+  const { sid, link } = await flow.createSweep(ctxs.get(0), { deposit, recipient: recipient.getAddress().toBase58(), amountMicro: 2_000_000n, feeMicro: 1000n, quorum });
+  const relayR = g.members[0].relay;
+  let confirmed = false, view;
+  for (let r = 0; r < 40; r++) {
+    for (const idx of quorum) view = await flow.advanceSweep(ctxs.get(idx), sid, { join: true, approve: true, assemble: true, publish: idx === quorum[0] });
+    if (!confirmed) {
+      const { request } = await flow.readPaymentRequest(relayR, link);
+      if (request) { await flow.confirmPayment(relayR, link, request, (a, b, c, d) => recipient.confirmVaultRecipient(a, b, c, d)); confirmed = true; }
+    }
+    if (view.phase === "published") break;
+  }
+  check("board: a payment with change is published through the contract mailbox", view?.phase === "published", view?.phase);
+  lap("payment done");
+  if (view?.finalTx) wasm.WasmVaultAssembler.validateFinal(g.setup.record, view.finalTx, 10n);
+  if (!board.live) {
+    check("board: entries are in the board's order", board.entries.every((e, i) => e.seq === i + 1));
+    const big = board.entries.reduce((x, e) => (e.value.length > x.value.length ? e : x));
+    console.log(`    board use, 2-of-3 threshold + audit: setup ${setupEntries} entries / ${setupBytes} B; one payment ${board.entries.length - setupEntries} entries / ${board.used.bytes - setupBytes} B; largest value ${big.value.length} B (${big.key})`);
+  } else {
+    // A second reader, fresh, rebuilds everything from the chain alone.
+    const reader = new OB.OotleVaultRelay(await board.CH.ootleBoardChain(board.payer, board.indexer, board.board, board.template), ...boardCfg(board, g.vid, g.addresses, 1, null, { m: 2, n: 3, network: "esmeralda", addresses: g.addresses, threshold: true, audit: true, claimed: [] }));
+    reader.setKey(await C.importSecretKey(g.vaultKey));
+    await reader.refresh();
+    const fin = await reader.getRawItem(`sweep/${sid}/final`);
+    check("board (live): a fresh reader rebuilds the board from the chain alone and finds the final transaction", reader.state.count > 30 && !!fin, `${reader.state.count} entries, ${board.writes} write calls`);
+  }
+}
+
 try {
+  if (process.env.LIVE_BOARD) {
+    await boardPayment(await liveBoard(process.env.LIVE_BOARD));
+    throw "live-done";
+  }
   await runSweep(2, 3, [0, 2], "2-of-3");
   await runSweep(3, 5, [1, 3, 4], "3-of-5");
   const big = await runSweep(5, 7, [0, 1, 3, 5, 6], "5-of-7");
+
+  // --- threshold vault: key from the distributed key generation, spent through the same relay flow ---
+  {
+    const t = await runSweep(2, 3, [0, 2], "threshold 2-of-3", true);
+    const rec = JSON.parse(t.g.setup.record);
+    check("threshold: the record carries a group key and the sweep has one input", typeof rec.groupKeyHex === "string" && JSON.parse(t.view.finalTx).body.inputs.length === 1);
+    const other = await runSweep(3, 5, [0, 3, 4], "threshold 3-of-5 (other quorum)", true);
+    // different members, same vault: a different quorum also spends
+    const g2 = await formThresholdGroup(2, 3);
+    check("threshold: every member holds the same group key", new Set(g2.members.map((x) => JSON.parse(x.setup.record).groupKeyHex)).size === 1);
+    check("threshold: no member's signing key is the group key", g2.members.every((x) => x.signer.publicKeyHex !== JSON.parse(x.setup.record).groupKeyHex));
+
+    // The audit key on a threshold vault: a payment with change is published and the audit secret reads the change.
+    {
+      const g = await formThresholdGroup(2, 3, { audit: true });
+      const record = JSON.parse(g.setup.record);
+      check("threshold+audit: the record carries the group key and the audit key", record.groupKeyHex && record.auditKeyHex === g.audit.publicHex);
+      const funder = new wasm.WasmWallet("esmeralda");
+      const dep = JSON.parse(funder.createVaultInput(g.setup.record, 5_000_000n));
+      check("threshold+audit: the audit secret reads a deposit", JSON.parse(wasm.vaultAuditOpen(g.setup.record, g.audit.secretHex, dep.outputJson))?.valueMicro === "5000000");
+      const deposit = await flow.postDeposit(g.members[0].relay, g.members[0].token, { outputJson: dep.outputJson, inputMaskHex: dep.inputMaskHex, valueMicro: "5000000", fundedAt: Date.now() });
+      const recipient = new wasm.WasmWallet("esmeralda");
+      const quorum = [0, 2];
+      const ctxs = new Map(g.members.map((mem) => [mem.myIndex, ctxFor(g, mem, 2, 3)]));
+      const { sid, link } = await flow.createSweep(ctxs.get(0), { deposit, recipient: recipient.getAddress().toBase58(), amountMicro: 2_000_000n, feeMicro: 1000n, quorum });
+      const relayR = new VaultRelay(base, g.vid, await C.importSecretKey(C.newSecretKey()));
+      let confirmed = false, view;
+      for (let r = 0; r < 40; r++) {
+        for (const idx of quorum) view = await flow.advanceSweep(ctxs.get(idx), sid, { join: true, approve: true, assemble: true, publish: idx === quorum[0] });
+        if (!confirmed) {
+          const { request } = await flow.readPaymentRequest(relayR, link);
+          if (request) { await flow.confirmPayment(relayR, link, request, (a, b, c, d) => recipient.confirmVaultRecipient(a, b, c, d)); confirmed = true; }
+        }
+        if (view.phase === "published") break;
+      }
+      check("threshold+audit: a payment with change is published", view?.phase === "published", view?.phase);
+      if (view?.finalTx) {
+        wasm.WasmVaultAssembler.validateFinal(g.setup.record, view.finalTx, 10n);
+        const outs = JSON.parse(view.finalTx).body.outputs;
+        const reads = outs.map((o) => JSON.parse(wasm.vaultAuditOpen(g.setup.record, g.audit.secretHex, JSON.stringify(o)))).filter(Boolean);
+        check("threshold+audit: the audit secret reads the change and only the change", reads.length === 1 && reads[0].valueMicro === "2999000");
+      }
+    }
+
+    // The same vault carried by the Ootle board instead of the relay: setup, payment with change, and the audit key.
+    await boardPayment(fakeBoard());
+
+    // Strangers, forgeries, a lying indexer, retries and a changed key.
+    {
+      const board = fakeBoard();
+      const wallets = Array.from({ length: 3 }, () => new wasm.WasmWallet("esmeralda"));
+      const addresses = wallets.map(addressOf);
+      const vid = C.randomHex(32);
+      board.setup(vid, addresses);
+      const meta = { m: 2, n: 3, network: "esmeralda", addresses, claimed: [] };
+      const mk = (writer, slot, wallet, opts) => new OB.OotleVaultRelay(board.handle(writer, opts), ...boardCfg(board, vid, addresses, slot, wallet, meta));
+      const key = await C.importSecretKey(C.newSecretKey());
+      const refused = async (f, text) => { try { await f(); return false; } catch (e) { return !text || String(e.message ?? e).includes(text); } };
+
+      // a stranger (or a member before binding) cannot write at all
+      check("board: a stranger cannot write", await refused(() => board.handle("ee".repeat(32)).put("dkg/slot0/r1", "junk"), "not a bound member"));
+      // a stranger cannot bind with a made-up or another member's signature
+      check("board: a forged binding is refused", await refused(() => board.handle("ee".repeat(32)).bind(0, 0, "00".repeat(32), "00".repeat(32)), "invalid binding signature"));
+      const real = mk("aa".repeat(32), 0, wallets[0]); real.setKey(key);
+      await real.bindSlot((message) => M.sign(wallets[0], "bind", message));
+      const b0 = board.bindings[0];
+      check("board: a copied binding signature cannot bind another key", await refused(() => board.handle("dd".repeat(32)).bind(0, 1, b0.nonceHex, b0.signatureHex), "invalid binding signature"));
+      check("board: member 1's signature cannot bind member 0's place", await refused(async () => {
+        const sig = M.sign(wallets[1], "bind", OB.ootleBindMessage(board.board, 0, 1, "dd".repeat(32)));
+        await board.handle("dd".repeat(32)).bind(0, 1, sig.nonceHex, sig.signatureHex);
+      }, "invalid binding signature"));
+      await real.put("dkg/slot0/r1", "", { v: "real" });
+      const reader = mk("cc".repeat(32), 2, null);
+      const seen = await reader.items("dkg/", key);
+      check("board: the member's own entry is read", JSON.stringify(seen["dkg/slot0/r1"]) === JSON.stringify({ v: "real" }), JSON.stringify(seen));
+      // a member cannot speak for another slot, through the contract or around it
+      const other = mk("bb".repeat(32), 1, wallets[1]); other.setKey(key);
+      await other.bindSlot((message) => M.sign(wallets[1], "bind", message));
+      check("board: the contract refuses a write into another member's slot", await refused(() => other.put("dkg/slot0/to1", "", { v: "pretend" }), "another member's slot"));
+      check("board: a member writes its own slot", (await other.put("dkg/slot1/r1", "", { v: 1 })) === true);
+      check("board: the same value again is accepted, a different one is refused", (await other.putRaw("dkg/slot1/r1", "", "x")) === false);
+      // first entry for a shared key wins
+      await other.put("sweep/s1/proposal", "", { v: "first" });
+      await real.put("sweep/s1/proposal", "", { v: "second" });
+      check("board: the first entry for a key wins", JSON.stringify((await reader.items("sweep/", key))["sweep/s1/proposal"]) === JSON.stringify({ v: "first" }));
+
+      // a write that timed out but landed is not written again, and counts as done
+      const flaky = mk("bb".repeat(32), 1, wallets[1], { failAfterPut: true }); flaky.setKey(key);
+      const before = board.entries.length;
+      check("board: a write that landed despite an error counts as written", (await flaky.put("dkg/slot1/late", "", { v: 2 })) === true && board.entries.length === before + 1);
+      // (sealing is randomised, so a retry made by sealing again is "already written, different bytes": false, as the relay says)
+      check("board: retrying it writes nothing more", (await other.put("dkg/slot1/late", "", { v: 2 })) === false && board.entries.length === before + 1);
+      const landed = board.entries.find((e) => e.key === "dkg/slot1/late");
+      check("board: retrying the exact same bytes is accepted as written", (await other.putRaw("dkg/slot1/late", "", landed.value)) === true && board.entries.length === before + 1);
+
+      // the member moves to a new Ootle key: the next generation; the old key can no longer write; history stays
+      const moved = mk("ab".repeat(32), 0, wallets[0]); moved.setKey(key);
+      await moved.bindSlot((message) => M.sign(wallets[0], "bind", message));
+      check("board: a member can move its place to a new key (generation 1)", board.bindings[0].key === "ab".repeat(32) && board.bindings[0].generation === 1);
+      check("board: the old key can no longer write", await refused(() => board.handle("aa".repeat(32)).put("x/y", "z"), "not a bound member"));
+      check("board: entries made with the old key are still believed", JSON.stringify((await reader.items("dkg/", key))["dkg/slot0/r1"]) === JSON.stringify({ v: "real" }));
+
+      // what a lying indexer could report is refused
+      const lying = async (f, text) => { board.lie.state = f; const r = await refused(() => mk("cc".repeat(32), 2, null).refresh(), text); board.lie.state = null; return r; };
+      check("board: a board for another vault is refused", await lying((st) => ({ ...st, vaultId: C.randomHex(32) }), "another vault"));
+      check("board: a board listing other members is refused", await lying((st) => ({ ...st, members: [st.members[1], st.members[0], st.members[2]] }), "different members"));
+      check("board: a board for another network is refused", await lying((st) => ({ ...st, network: 0 }), "another network"));
+      check("board: a binding whose signature does not verify is refused", await lying((st) => ({ ...st, bindings: st.bindings.map((b, i) => (i === 2 ? { key: "ee".repeat(32), generation: 0, nonceHex: b0.nonceHex, signatureHex: b0.signatureHex } : b)) }), "does not verify"));
+      check("board: one key in two places is refused", await lying((st) => ({ ...st, bindings: [st.bindings[0], st.bindings[0], null] }), "two places"));
+      board.lie.entry = (e) => (e.key === "dkg/slot1/r1" ? { ...e, slot: 0 } : e);
+      const fooled = await mk("cc".repeat(32), 2, null).items("dkg/", key);
+      board.lie.entry = null;
+      check("board: an entry whose slot disagrees with its key is ignored", !("dkg/slot1/r1" in fooled), JSON.stringify(Object.keys(fooled)));
+    }
+
+    // A reload at every step of key setup does not break the vault.
+    {
+      const r = await formThresholdGroup(2, 3, { reload: true });
+      check("threshold: key setup that reloads at every step still finishes with one group key", new Set(r.members.map((x) => JSON.parse(x.setup.record).groupKeyHex)).size === 1 && r.members.every((x) => x.saved));
+    }
+
+    // After a reload only the stored share is left: it must be enough to rejoin the finished vault.
+    {
+      const mem = g2.members[1];
+      const params = { wasm, relay: mem.relay, token: mem.token, vid: g2.vid, network: "esmeralda", m: 2, n: 3, slot: mem.slot, addresses: g2.addresses };
+      const again = wasm.WasmVaultSigner.fromSecretKeyHex("esmeralda", mem.signer.exportSecretKeyHex());
+      check("threshold: a member restored from only the saved share is still done", (await D.stepProof(params, again)).stage === "done");
+      const wrong = wasm.WasmVaultSigner.fromSecretKeyHex("esmeralda", g2.members[2].signer.exportSecretKeyHex());
+      await expectThrow("threshold: someone else's share is refused for this slot", () => D.stepProof(params, wrong));
+      const fresh = wasm.WasmVaultSigner.fromWallet(mem.wallet, g2.vid);
+      await expectThrow("threshold: a wallet-derived key is not accepted in place of the share", () => D.stepProof(params, fresh));
+    }
+
+    // A member who vouches for a different key than the others computed is caught and named.
+    {
+      const n3 = 3, m2 = 2;
+      const wallets = Array.from({ length: n3 }, () => new wasm.WasmWallet("esmeralda"));
+      const addresses = wallets.map(addressOf);
+      const vid = await createRelayVault(base, { m: m2, n: n3, network: "esmeralda", addresses });
+      const mem = [];
+      for (let slot = 0; slot < n3; slot++) {
+        const token = await M.claimMySlot(base, vid, slot, wallets[slot]);
+        mem.push({ slot, wallet: wallets[slot], token, relay: new VaultRelay(base, vid, null), shareSigner: { current: null } });
+      }
+      const k = C.newSecretKey();
+      await M.publishVaultKey(wasm, mem[0].relay, mem[0].token, addresses, k);
+      for (const x of mem) x.relay.setKey(await C.importSecretKey(await M.fetchVaultKey(x.wallet, x.relay, x.slot)));
+      for (const x of mem) {
+        x.dkg = new wasm.WasmDkg("esmeralda", x.slot + 1, n3, m2);
+        x.params = { wasm, wallet: x.wallet, relay: x.relay, token: x.token, vid, network: "esmeralda", m: m2, n: n3, slot: x.slot, addresses, label: "m" + x.slot };
+      }
+      for (const x of mem) await D.stepDkg(x.params, x.dkg, x.shareSigner); // everyone publishes round 1; member 2 also sends round 2
+      await D.stepDkg(mem[0].params, mem[0].dkg, mem[0].shareSigner);
+      await D.stepDkg(mem[1].params, mem[1].dkg, mem[1].shareSigner); // honest members finish and sign what they computed
+      // member 2 signs a different key (a made-up share list) with its real address key
+      const fakeShares = [0, 1, 2].map(() => new wasm.WasmWallet("esmeralda").vaultRelayToken(vid));
+      const fakeGroup = fakeShares[0];
+      const text = `outruna-vault-dkg-result-v1|${vid}|esmeralda|${m2}|${n3}|${fakeGroup}|${fakeShares.join(",")}`;
+      const hash = wasm.blake2b256Hex(new TextEncoder().encode(text));
+      const sig = M.sign(mem[2].wallet, "bind", `dkg-done:${vid}:${hash}`);
+      await mem[2].relay.put("dkg/slot2/done", mem[2].token, { groupKeyHex: fakeGroup, sharesHex: fakeShares, hash, sig });
+      let caught = null;
+      try { await D.stepDkg(mem[0].params, mem[0].dkg, mem[0].shareSigner); } catch (e) { caught = e; }
+      check("threshold: a member vouching for a different key is caught", caught instanceof D.DkgError, String(caught?.message ?? "no error").slice(0, 60));
+      check("threshold: the mismatching member is named", caught?.slots?.includes(2) === true, JSON.stringify(caught?.slots));
+      check("threshold: no policy record is produced from a mismatched setup", (await D.readThresholdSetup({ wasm, relay: mem[0].relay, vid, network: "esmeralda", m: m2, n: n3, addresses })).record === null);
+    }
+  }
 
   // --- audit key: a vault whose amounts the audit secret can read, and nothing else ---
   {
@@ -201,6 +557,59 @@ try {
     }
     check("audit: the recipient confirmed, so only the missing audit secret can stop the payment", confirmed2);
     check("audit: a signer without the audit secret does not approve a payment with change", refused && ph !== "published", lastErr.slice(0, 80) + " | " + ph);
+  }
+
+  // --- backup: only the member's own seed opens it, and any change to the file is noticed ---
+  {
+    const g = await formGroup(2, 3);
+    const me = g.wallets[0], other = g.wallets[1];
+    const content = { vid: g.vid, network: "esmeralda", m: 2, n: 3, slot: 0, label: "Team", me: "Alex", createdAt: 1, sealingKey: g.vaultKey, record: g.setup.record, deposits: [{ id: "aa", outputJson: "{}", inputMaskHex: "11".repeat(32), valueMicro: "5", fundedAt: 1 }] };
+    const file = await B.createBackup(me, 7, content);
+    const back = await B.openBackup(me, file);
+    check("backup: the same wallet gets back exactly what was saved", JSON.stringify(back) === JSON.stringify(content));
+    check("backup: the file names neither the vault nor the address", !file.includes(g.vid) && !file.includes(g.addresses[0]) && !file.includes(g.vaultKey));
+    await expectThrow("backup: another wallet cannot open it", () => B.openBackup(other, file));
+    const f = JSON.parse(file);
+    await expectThrow("backup: a changed ciphertext is refused", () => B.openBackup(me, JSON.stringify({ ...f, sealed: f.sealed.slice(0, -4) + (f.sealed.endsWith("AAAA") ? "BBBB" : "AAAA") })));
+    await expectThrow("backup: a changed number is refused", () => B.openBackup(me, JSON.stringify({ ...f, index: 8 })));
+    await expectThrow("backup: a changed name is refused", () => B.openBackup(me, JSON.stringify({ ...f, id: "00".repeat(32) })));
+    await expectThrow("backup: not a backup", () => B.openBackup(me, "{}"));
+    await expectThrow("backup: not json", () => B.openBackup(me, "hello"));
+    const again = await B.createBackup(me, 7, content);
+    check("backup: two backups of the same data differ (fresh nonce)", again !== file);
+    check("backup: the key and the name are different wallets', different numbers'", me.vaultBackupKey(0) !== me.vaultBackupKey(1) && me.vaultBackupKey(0) !== other.vaultBackupKey(0));
+  }
+
+  // --- a member who posts a bad partial signature is named, and a restart without them finishes ---
+  {
+    const g = await formGroup(2, 3);
+    const funder = new wasm.WasmWallet("esmeralda");
+    const dep = JSON.parse(funder.createVaultInput(g.setup.record, 5_000_000n));
+    const deposit = await flow.postDeposit(g.members[0].relay, g.members[0].token, { outputJson: dep.outputJson, inputMaskHex: dep.inputMaskHex, valueMicro: "5000000", fundedAt: Date.now() });
+    const recipient = new wasm.WasmWallet("esmeralda");
+    const quorum = [0, 2];
+    const ctxs = new Map(g.members.map((mem) => [mem.myIndex, ctxFor(g, mem, 2, 3)]));
+    const { sid, link } = await flow.createSweep(ctxs.get(0), { deposit, recipient: recipient.getAddress().toBase58(), amountMicro: 4_999_000n, feeMicro: 1000n, quorum });
+    const relayR = new VaultRelay(base, g.vid, await C.importSecretKey(C.newSecretKey()));
+    let confirmed = false, view;
+    // member at policy index 0 goes first each round; stop as soon as index 2 has signed, before 0 does
+    for (let r = 0; r < 40; r++) {
+      for (const idx of quorum) view = await flow.advanceSweep(ctxs.get(idx), sid, { join: true, approve: true, assemble: true });
+      if (!confirmed) {
+        const { request } = await flow.readPaymentRequest(relayR, link);
+        if (request) { await flow.confirmPayment(relayR, link, request, (a, b, c, d) => recipient.confirmVaultRecipient(a, b, c, d)); confirmed = true; }
+      }
+      view = await flow.readSweep(ctxs.get(0), sid);
+      if (view.partials[1] !== null && view.partials[0] === null) break;
+    }
+    check("blame: the honest member signed and the other has not", view.partials[1] !== null && view.partials[0] === null, JSON.stringify(view.partials.map((x) => x !== null)) + " " + view.phase);
+    const cheat = g.members.find((x) => x.myIndex === 0);
+    const bad = JSON.parse(cheat.signer.sign("[" + view.gates.join(",") + "]"));
+    bad.pairedOffsetHex = "01" + "00".repeat(31);
+    await cheat.relay.put("sweep/" + sid + "/slot" + cheat.slot + "/partial", cheat.token, bad);
+    let caught = null;
+    try { await flow.advanceSweep(ctxs.get(2), sid, { assemble: true }); } catch (e) { caught = e; }
+    check("blame: the assembler names the member who sent the bad partial", caught?.name === "BadPartialError" && caught.slots.length === 1 && caught.slots[0] === cheat.slot, String(caught?.message ?? "no error").slice(0, 90));
   }
 
   // --- adversarial, against the finished 5-of-7 group ---
@@ -474,6 +883,8 @@ try {
     check('the payment completes without the member who stalled', v.phase === 'published', v.phase);
   }
 }
+} catch (e) {
+  if (e !== "live-done") throw e;
 } finally {
   server.close();
   fs.rmSync(dataDir, { recursive: true, force: true });

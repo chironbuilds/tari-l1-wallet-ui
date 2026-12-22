@@ -3,7 +3,7 @@ import { ArrowLeft, CheckCircle2, ShieldAlert } from "lucide-react";
 import { Badge, Button, Card, CopyButton } from "../ui";
 import { useToast } from "../toast";
 import { formatMicro, truncMiddle } from "../../lib/format";
-import { advanceSweep, cancelSweep, createPaymentRequest, ensureSession, joinPayment, readPayment, resolveDeposit, reviewTerms, stalledSlots, type PaymentSummary, type SweepView, type VaultCtx } from "../../lib/vault/flow";
+import { BadPartialError, advanceSweep, cancelSweep, createPaymentRequest, ensureSession, joinPayment, readPayment, resolveDeposit, reviewTerms, stalledSlots, type PaymentSummary, type SweepView, type VaultCtx } from "../../lib/vault/flow";
 import { linkUrl } from "../../lib/vault/links";
 import type { StoredVault } from "../../lib/vault/storage";
 import { PhaseBadge } from "./VaultHome";
@@ -91,6 +91,7 @@ export function PaymentCard({ ctx, vault, sid, onBack }: { ctx: VaultCtx; vault:
       try {
         await step();
       } catch (e) {
+        if (e instanceof BadPartialError) setBlamed(e.slots);
         setError(e instanceof Error ? e.message : String(e));
       }
     },
@@ -114,6 +115,11 @@ export function PaymentCard({ ctx, vault, sid, onBack }: { ctx: VaultCtx; vault:
   };
 
   /** Same terms, new payment: cancels the stuck one, asks again, and the person asking joins as before. */
+  /** Members whose signature failed to verify in the last attempt. */
+  const [blamed, setBlamed] = useState<number[]>([]);
+  const stalled = view && view.phase !== "cancelled" && view.phase !== "published" && Date.now() - view.meta.createdAt > 120_000 ? stalledSlots(ctx, view).filter((s) => s !== ctx.slot) : [];
+  const nameOf = (slot: number) => ctx.setup.members.find((m) => m.slot === slot)?.label || `member ${slot + 1}`;
+
   async function redo() {
     if (!summary) return;
     setBusy(true);
@@ -123,6 +129,7 @@ export function PaymentCard({ ctx, vault, sid, onBack }: { ctx: VaultCtx; vault:
       // Members who held the last attempt up are left out of the next one, so they cannot do it twice.
       const exclude = new Set<number>(summary.request?.terms.exclude ?? []);
       if (view) for (const slot of stalledSlots(ctx, view)) if (slot !== ctx.slot) exclude.add(slot);
+      for (const slot of blamed) if (slot !== ctx.slot) exclude.add(slot);
       await cancelSweep(ctx, sid);
       const { pid, link } = await createPaymentRequest(ctx, { deposit, recipient: summary.recipient, amountMicro: summary.amountMicro, feeMicro: summary.feeMicro, exclude: [...exclude] });
       void link;
@@ -250,6 +257,17 @@ export function PaymentCard({ ctx, vault, sid, onBack }: { ctx: VaultCtx; vault:
         <Button loading={busy} onClick={() => void redo()}>
           Start this payment again
         </Button>
+      )}
+      {!stale && (stalled.length > 0 || blamed.length > 0) && (
+        <div className="space-y-2">
+          <Note tone="warn">
+            {blamed.length > 0
+              ? `The signature from ${blamed.map(nameOf).join(" and ")} did not check out. `
+              : `${stalled.map(nameOf).join(" and ")} has not responded for over two minutes. `}
+            Any {ctx.m} of {ctx.n} members can approve, so you can start the payment again without them.
+          </Note>
+          <Button loading={busy} onClick={() => void redo()}>Start again without them</Button>
+        </div>
       )}
 
       {isSigner && !cancelled && !view.mine.committed && view.phase === "collecting" && !summary?.request && (

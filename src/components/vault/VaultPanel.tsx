@@ -13,6 +13,11 @@ import { Note, NETWORK_FOR_VAULTS } from "./shared";
 import { VaultHome } from "./VaultHome";
 import { ReceiptPage } from "./ReceiptPage";
 import { AuditLedger, decodeAuditPackage, type AuditPackage } from "./AuditLedger";
+import { openBackup } from "../../lib/vault/backup";
+import { saveShare } from "../../lib/vault/shares";
+import { boardMetaText, parseBoardMeta } from "../../lib/vault/runtime";
+import { L1_NETWORK_BYTE, VAULT_BOARD_TEMPLATE, createBoard, readBoard } from "../../lib/vault/ootleChain";
+import { indexerUrlFor, toOotleNetwork, type NetworkName } from "@chironbuilder/ootle-sdk";
 
 type View =
   | { k: "list" }
@@ -59,7 +64,33 @@ export function VaultPanel({ initialLink }: { initialLink?: VaultLink | null }) 
 
 function List({ vaults, setView, refresh }: { vaults: StoredVault[]; setView: (v: View) => void; refresh: () => void }) {
   const toast = useToast();
+  const { wallet, l2 } = useStore();
   const [paste, setPaste] = useState("");
+  async function restore(file: File) {
+    if (!wallet) return toast({ tone: "error", title: "Unlock your wallet first" });
+    try {
+      if (file.size > 4 * 1024 * 1024) throw new Error("That file is too large to be a backup.");
+      const b = await openBackup(wallet, await file.text());
+      const stored: StoredVault = { vid: b.vid, label: b.label, network: b.network, m: b.m, n: b.n, slot: b.slot, me: b.me, createdAt: b.createdAt, ...(b.share ? { threshold: true, backedUp: true } : {}), ...(b.backend === "ootle" && b.board ? { backend: "ootle" as const, board: b.board } : {}) };
+      // A threshold member's share cannot be recomputed from the seed; the backup is where it comes back from.
+      if (b.share) await saveShare(wallet, 0, b.vid, b.share);
+      saveVault(stored);
+      const entry = await unlockVault(stored, wallet, l2.identity ? { account: l2.identity.account } : null);
+      if (!entry.relay.hasKey && b.sealingKey) entry.relay.setKey(await importSecretKey(b.sealingKey));
+      let restored = 0;
+      if (entry.relay.hasKey) {
+        for (const d of b.deposits) {
+          try { if (await entry.relay.put(`dep/${d.id}`, entry.token, d)) restored++; } catch { /* already there, or the server refused */ }
+        }
+      }
+      refresh();
+      setView({ k: "open", vid: b.vid });
+      toast({ tone: "success", title: "Vault restored", message: restored ? `${restored} deposit record${restored === 1 ? "" : "s"} put back on the server.` : "Nothing needed putting back." });
+    } catch (e) {
+      toast({ tone: "error", title: "Could not restore", message: e instanceof Error ? e.message : String(e) });
+    }
+  }
+
   function openPasted() {
     const link = parseLink(paste.trim());
     if (!link) return toast({ tone: "error", title: "That is not a vault link" });
@@ -107,6 +138,10 @@ function List({ vaults, setView, refresh }: { vaults: StoredVault[]; setView: (v
         <Button onClick={() => setView({ k: "create" })}>
           <Plus size={15} /> Create a vault
         </Button>
+        <label className="inline-flex cursor-pointer items-center gap-2 rounded-xl border px-3.5 py-2 text-sm font-medium text-[var(--tari-text)]" style={{ borderColor: "var(--tari-border)" }}>
+          Restore from a backup
+          <input type="file" accept="application/json,.json" className="hidden" onChange={(e) => { const f = e.target.files?.[0]; e.target.value = ""; if (f) void restore(f); }} />
+        </label>
         <Button variant="outline" onClick={() => setView({ k: "audit" })}>
           <ShieldCheck size={15} /> Audit a vault
         </Button>
@@ -159,6 +194,10 @@ function Create({ onDone, onBack }: { onDone: (vid: string) => void; onBack: () 
   const [others, setOthers] = useState<string[]>(Array(11).fill(""));
   const [busy, setBusy] = useState(false);
   const [audit, setAudit] = useState(false);
+  const [kind, setKind] = useState<"multisig" | "threshold">("multisig");
+  const [carrier, setCarrier] = useState<"relay" | "ootle">("relay");
+  const boardTemplate = VAULT_BOARD_TEMPLATE[NETWORK_FOR_VAULTS] ?? "";
+  const { l2 } = useStore();
   const [done, setDone] = useState<{ vid: string; link: string } | null>(null);
 
   const mChoices = useMemo(() => Array.from({ length: n - 1 }, (_, i) => i + 2), [n]);
@@ -175,19 +214,39 @@ function Create({ onDone, onBack }: { onDone: (vid: string) => void; onBack: () 
   const list = others.slice(0, n - 1).map((x) => x.trim());
   const keys = list.map((a) => (a ? spendKeyOf(wasm, a) : null));
   const bad = keys.some((k) => k === null) || new Set(keys).size !== keys.length || keys.includes(spendKeyOf(wasm, myAddress));
-  const ok = !!wallet && name.trim() && me.trim() && !bad;
+  const ok = !!wallet && name.trim() && me.trim() && !bad && (carrier === "relay" || (!!boardTemplate && !!l2.identity));
 
   async function create() {
     if (!wallet) return;
     setBusy(true);
     try {
       const addresses = [myAddress, ...list];
-      const vid = await createRelayVault(relayBase(), { m, n, network: NETWORK_FOR_VAULTS, addresses, ...(audit ? { audit: true } : {}) });
-      const token = await claimMySlot(relayBase(), vid, 0, wallet);
       const vaultKey = newSecretKey();
+      let vid: string;
+      if (carrier === "ootle") {
+        // The board is created by this wallet's Ootle account, which pays the fee. The vault id is the vault's own
+        // (its keys are derived from it), so the vault can move to another board later without changing a key.
+        if (!l2.identity) throw new Error("Open the Ootle (L2) side of your wallet first.");
+        const indexer = indexerUrlFor(toOotleNetwork(NETWORK_FOR_VAULTS as NetworkName));
+        const meta = boardMetaText({ m, n, network: NETWORK_FOR_VAULTS, addresses, audit, threshold: kind === "threshold" });
+        vid = Array.from(crypto.getRandomValues(new Uint8Array(32)), (b) => b.toString(16).padStart(2, "0")).join("");
+        const members = addresses.map((a) => spendKeyOf(wasm, a));
+        if (members.some((k) => !k)) throw new Error("A member address is not valid.");
+        const board = await createBoard(l2.identity.account, indexer, boardTemplate, { vaultId: vid, meta, network: L1_NETWORK_BYTE[NETWORK_FOR_VAULTS] ?? -1, members: members as string[] });
+        const stored: StoredVault = { vid, label: name.trim(), network: NETWORK_FOR_VAULTS, m, n, slot: 0, me: me.trim(), createdAt: Date.now(), backend: "ootle", board, ...(kind === "threshold" ? { threshold: true } : {}) };
+        saveVault(stored);
+        const entry = await unlockVault(stored, wallet, { account: l2.identity.account });
+        entry.relay.setKey(await importSecretKey(vaultKey));
+        entry.sealingKey = vaultKey;
+        await publishVaultKey(wasm, entry.relay, "", addresses, vaultKey);
+        setDone({ vid, link: linkUrl(window.location.origin, { t: "invite", vid, board }) });
+        return;
+      }
+      vid = await createRelayVault(relayBase(), { m, n, network: NETWORK_FOR_VAULTS, addresses, ...(audit ? { audit: true } : {}), ...(kind === "threshold" ? { threshold: true } : {}) });
+      const token = await claimMySlot(relayBase(), vid, 0, wallet);
       const relay = new VaultRelay(relayBase(), vid, await importSecretKey(vaultKey));
       await publishVaultKey(wasm, relay, token, addresses, vaultKey);
-      const stored: StoredVault = { vid, label: name.trim(), network: NETWORK_FOR_VAULTS, m, n, slot: 0, me: me.trim(), createdAt: Date.now() };
+      const stored: StoredVault = { vid, label: name.trim(), network: NETWORK_FOR_VAULTS, m, n, slot: 0, me: me.trim(), createdAt: Date.now(), ...(kind === "threshold" ? { threshold: true } : {}) };
       saveVault(stored);
       await unlockVault(stored, wallet);
       setDone({ vid, link: linkUrl(window.location.origin, { t: "invite", vid }) });
@@ -219,6 +278,20 @@ function Create({ onDone, onBack }: { onDone: (vid: string) => void; onBack: () 
       <BackTitle onBack={onBack} title="Create a vault" />
       <Field label="Vault name">
         <TextInput value={name} onChange={(e) => setName(e.target.value)} placeholder="Family savings" maxLength={40} />
+      </Field>
+      <Field label="Vault type" hint={kind === "multisig"
+        ? "Each member signs with their own key, derived from their wallet seed, so a lost browser is recovered from the seed alone. The chain shows an m-of-n script with the member keys."
+        : "One shared key is created by all members together; nobody ever holds all of it. The chain shows an ordinary single key, with no member list or signer count. Each member's share is random, so it lives in this browser and in a backup file you must keep: the seed alone cannot bring it back."}>
+        <Segmented value={kind} onChange={(v) => setKind(v as "multisig" | "threshold")} options={[{ value: "multisig", label: "Multisig" }, { value: "threshold", label: "Threshold (private)" }]} />
+      </Field>
+      <Field label="Where members' messages go" hint={carrier === "relay"
+        ? "Through this site's relay server: fast and free, but the server can delay or drop messages (it can never move funds or read them)."
+        : boardTemplate
+          ? l2.identity
+            ? "Through a contract on Tari Ootle: no server in the path, and only members can write to it. Each member needs a little Ootle TARI (about 0.01 per message; creating the board about 0.02), and the member addresses are public on Ootle. Slower: about 10 seconds per message."
+            : "Through a contract on Tari Ootle. Open the Ootle (L2) side of your wallet first: your Ootle account pays the fees."
+          : "Through a contract on Tari Ootle. Not available yet: the contract is not published on this network."}>
+        <Segmented value={carrier} onChange={(v) => setCarrier(v as "relay" | "ootle")} options={[{ value: "relay", label: "Relay server" }, { value: "ootle", label: "Ootle contract" }]} />
       </Field>
       <Field label="How many people hold keys?">
         <Segmented
@@ -270,7 +343,7 @@ function BackTitle({ onBack, title }: { onBack: () => void; title: string }) {
 
 function Join({ link, onDone, onBack }: { link: Extract<VaultLink, { t: "invite" }>; onDone: (vid: string) => void; onBack: () => void }) {
   const toast = useToast();
-  const { wallet } = useStore();
+  const { wallet, l2 } = useStore();
   const [me, setMe] = useState("");
   const [busy, setBusy] = useState(false);
   const [meta, setMeta] = useState<Awaited<ReturnType<typeof readVaultMeta>> | null>(null);
@@ -278,12 +351,18 @@ function Join({ link, onDone, onBack }: { link: Extract<VaultLink, { t: "invite"
 
   useEffect(() => {
     let alive = true;
-    readVaultMeta(relayBase(), link.vid).then(
+    (link.board
+      ? readBoard(indexerUrlFor(toOotleNetwork(NETWORK_FOR_VAULTS as NetworkName)), link.board, VAULT_BOARD_TEMPLATE[NETWORK_FOR_VAULTS] ?? "").then((b) => {
+          if (b.vaultId !== link.vid) throw new Error("This invite's board belongs to another vault.");
+          return parseBoardMeta(b.meta, NETWORK_FOR_VAULTS);
+        })
+      : readVaultMeta(relayBase(), link.vid)
+    ).then(
       (m) => alive && setMeta(m),
       (e) => alive && setProblem(e instanceof Error ? e.message : String(e)),
     );
     return () => { alive = false; };
-  }, [link.vid]);
+  }, [link.vid, link.board]);
 
   const slot = meta && wallet ? mySlot(wasm, wallet, meta) : -1;
   const ok = !!meta && !!wallet && slot >= 0 && me.trim() && meta.network === NETWORK_FOR_VAULTS;
@@ -292,13 +371,14 @@ function Join({ link, onDone, onBack }: { link: Extract<VaultLink, { t: "invite"
     if (!meta || !wallet) return;
     setBusy(true);
     try {
-      await claimMySlot(relayBase(), link.vid, slot, wallet);
+      if (link.board && !l2.identity) throw new Error("This vault runs on Ootle. Open the Ootle (L2) side of your wallet first.");
+      if (!link.board) await claimMySlot(relayBase(), link.vid, slot, wallet);
       const stored: StoredVault = {
         vid: link.vid, label: link.label ?? `Vault ${link.vid.slice(0, 6)}`, network: meta.network, m: meta.m, n: meta.n,
-        slot, me: me.trim(), createdAt: Date.now(),
+        slot, me: me.trim(), createdAt: Date.now(), ...(meta.threshold ? { threshold: true } : {}), ...(link.board ? { backend: "ootle" as const, board: link.board } : {}),
       };
       saveVault(stored);
-      await unlockVault(stored, wallet);
+      await unlockVault(stored, wallet, l2.identity ? { account: l2.identity.account } : null);
       onDone(link.vid);
     } catch (e) {
       toast({ tone: "error", title: "Could not join", message: e instanceof Error ? e.message : String(e) });
@@ -339,19 +419,19 @@ function Join({ link, onDone, onBack }: { link: Extract<VaultLink, { t: "invite"
 }
 
 function Unlock({ vault, onBack, openSid }: { vault: StoredVault; onBack: () => void; openSid?: string }) {
-  const { wallet } = useStore();
+  const { wallet, l2 } = useStore();
   const [entry, setEntry] = useState<Unlocked | null>(() => getUnlocked(vault.vid) ?? null);
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
     if (entry || !wallet) return;
     let alive = true;
-    unlockVault(vault, wallet).then(
+    unlockVault(vault, wallet, l2.identity ? { account: l2.identity.account } : null).then(
       (u) => alive && setEntry(u),
       (e) => alive && setError(e instanceof Error ? e.message : String(e)),
     );
     return () => { alive = false; };
-  }, [entry, wallet, vault]);
+  }, [entry, wallet, vault, l2.identity]);
 
   if (entry) return <VaultHome entry={entry} onBack={onBack} openSid={openSid} />;
   return (

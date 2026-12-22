@@ -334,7 +334,7 @@ What we did not do, or have not checked:
 
 ## 12. Testing
 
-Rust: 79 unit tests in `tari_l1_wasm` pass (13 of them for the audit key, section 15.4), plus the integration suites. New ones cover the member signatures (wrong address, purpose, message), key wrapping (only the addressed wallet opens it, bound to context, fresh per wrap), the derivations (stable per seed and vault, unrelated across vaults and wallets, not the spend key) and the waived receipt (a relay stripping or adding the flag breaks the round).
+Rust: 95 unit tests in `tari_l1_wasm` pass (13 of them for the threshold vault, section 18; 13 for the audit key, one for the backup derivations, section 15.4; one for naming the member behind a bad partial, section 16.2), plus the integration suites. New ones cover the member signatures (wrong address, purpose, message), key wrapping (only the addressed wallet opens it, bound to context, fresh per wrap), the derivations (stable per seed and vault, unrelated across vaults and wallets, not the spend key) and the waived receipt (a relay stripping or adding the flag breaks the round).
 
 Relay: 15 unit tests covering claims (wrong signer, takeover, replay across vault, slot and purpose), write-once, slot scoping, receipt tokens, key grammar, limits and expiry, a cancel key without a slot, and the arrival time returned with the item list.
 
@@ -548,6 +548,186 @@ Findings:
 - **Ledger limits (low).** Outgoing amounts include the fee and cannot be tied to one payment. A block is the unit, so two vault spends in one block are summed. Recipients are never shown.
 - **Tested:** the whole flow headlessly against a real relay and the real wasm (create an audit vault, derive the key, enrol, deposit, pay with change, finalise through the consensus validator, read the change, refuse without the secret), and the ledger on blocks built from those real outputs.
 - **Not tested:** the screens in a browser, the ledger against real blocks from a node (the scan call and the full-output script comparison are written but unrun, and the script encoding the node returns has not been compared with ours), a funding transaction with an audit policy accepted by a real node, and any outside review.
+
+## 16. Possible improvements to the multisig (research notes)
+
+These are notes from reading the literature, not changes made. Each item says what the source supports and what is only my own analysis.
+
+### 16.1 What the references say
+
+- **MuSig2 (BIP 327)** requires random nonces. An adversary who can replay protocol messages can make a signer reuse a nonce, and a reused nonce leaks the key. MuSig2 is proven secure with concurrent sessions, under the algebraic one-more discrete logarithm assumption in the random oracle model.
+- **FROST (RFC 9591)** is a two-round threshold Schnorr scheme whose signatures verify as ordinary Schnorr signatures. The RFC has an identifiable-abort section. Key generation is out of its scope; a trusted-dealer method is in an appendix.
+- **ROAST** wraps FROST so that unresponsive signers cannot stall a session, and was evaluated at 67 of 100 signers on different continents.
+- **`frost-ristretto255`** (Zcash Foundation) offers a dealer mode and a DKG. NCC audited v0.6.0, including the DKG.
+- Tari's own Mimblewimble documentation says Bitcoin-style multisig on a UTXO does not exist natively, which is why the vault is built on TariScript.
+
+Not confirmed from these sources: the text of `CheckMultiSigVerifyAggregatePubKey` in the Tari RFCs, whether the ZF crate supports key refresh or resharing, and whether FROST can be made to use Tari's Schnorr challenge.
+
+### 16.2 Improvements, in the order I would do them
+
+1. **A review of the aggregation argument.** The quorum key is the plain sum of the signers' keys, protected by proofs of possession, where MuSig2 weights each key with a coefficient. That setting is standard, but the MuSig2 proof does not cover it with concurrent sessions. The vault avoids the question by allowing one active round per signer. This is open item 5 of section 11 and needs a reviewer who has not seen the code.
+2. **Automatic restart and named blame.** *Named blame is built; automatic restart is not.* A bad partial signature was already rejected. Now `badPartials` in the assembler names each member whose partial does not verify (it uses only public data and does not consume the one-time nonces), the assembler's error names them, and the payment screen offers "Start again without them" with those members excluded. The same button appears for members who have not answered for two minutes. Tested: honest partials blame nobody; a tampered, swapped or foreign-round partial blames exactly its sender; removing the check makes the tests fail; and end to end through a real relay a bad partial is named. Not built: the wallet restarting by itself with the first m members who answered, as ROAST does for FROST. Not tested: the new button in a browser.
+3. **Offline signing.** The round needs the relay. A file or QR proposal, signed on an air-gapped device and brought back, would use the same messages and serve cold custody.
+4. **Time-locked recovery.** For example, a spend with fewer signatures after a number of blocks, so that lost keys do not strand the funds. Whether TariScript can express this is not checked.
+5. **Parallel payments.** MuSig2's two nonces per signer allow several sessions at once. It would matter only if members want concurrent payments, and it should wait for item 1.
+6. **FROST in place of the subset-sum script.** Gains: one ordinary public key on chain, so n and m are not revealed; a smaller, cheaper script; and, if resharing is available, a group that can change without moving funds, which would remove the migration limit in section 11. Costs: a DKG or dealer step; random shares that cannot be re-derived from the wallet seed, so the restore-from-seed property of section 5.1 is lost; and a custom ciphersuite so that FROST matches Tari's challenge. This is a separate design study, not a patch.
+
+### 16.3 What I would not do
+
+Nothing here should weaken what is built. In particular, replacing commit-then-reveal of nonces needs the same review as item 1, and a faster round is not worth a weaker one.
+
+## 17. Restoring a member (backup file built; Ootle copy and FROST not built)
+
+### 17.1 What a restoring member needs
+
+| Data | Needed for | From the seed alone? | Where it is today |
+|---|---|---|---|
+| Signing key | Signing | Yes (derived from the seed and the vault id) | Recomputed |
+| Vault id | Finding the vault on the relay | No | The invite link; this browser |
+| Sealing key `K` | Reading relay items | Only through the relay's wrapped copy | The relay |
+| Policy record | Binding to a slot | No | The relay; the keys, m and n are also in the script on chain |
+| Deposit records (output and blinding factor) | Spending | No, except in an audit vault, where the blinding factor derives from the audit key and the output | The relay only |
+
+The deposit records are the gap: if the relay is lost, a deposit whose blinding factor nobody kept cannot be spent. This is open item 4 of section 11.
+
+### 17.2 What is built: an encrypted backup file
+
+A member can download a backup of a vault from its page and restore it from the list of vaults. The file holds the vault id, the network, m, n, the member's slot, the labels, the sealing key, the policy record and the deposit records. It does not hold the signing key, which is recomputed.
+
+- **Encryption.** AES-GCM under a key derived from the wallet seed with a one-way, domain-separated hash and a backup number (`vaultBackupKey`). It is unrelated to every signing key. The vault id, slot and keys are not visible in the file.
+- **Name.** The file's id comes from the seed in the same way (`vaultBackupId`) and links to neither the vault nor the address. It is bound into the encryption as associated data, so a file with a changed number, id or ciphertext is refused. Another wallet is refused before decryption.
+- **Restore.** The wallet opens the file, saves the vault, claims its slot again, and puts the deposit records back on the relay under their old ids (a record already there is left alone). If the relay no longer has the sealing key and the file does, the wallet uses the file's copy locally.
+- **Backup number.** Each vault gets the next free number when it is first backed up. A wallet that restores from the seed alone cannot list its vaults, which is why the Ootle idea in 17.3 numbers backups 0, 1, 2 and so on.
+- **Limits.** The backup is a snapshot: deposits made later are not in it, so a new backup is needed after funding. The file is exactly as safe as the recovery phrase: anyone with both reads the vault's amounts and records. The restore does not republish the sealing key to the relay.
+- **Tested** (e2e, real wasm): the same wallet gets back exactly what was saved; another wallet, a changed ciphertext, a changed number, a changed id, a non-backup and non-JSON are all refused; two backups of the same data differ. The key and id derivations are unit-tested (stable, per index, per wallet, not equal to a signing key). **Not tested:** the download and upload buttons in a browser, and a restore against a relay that lost the vault.
+
+### 17.3 Proposed: a copy on Ootle, not built
+
+The same encrypted blob could be written to an Ootle contract under its seed-derived id, so a wallet with only the seed could find it by trying numbers 0, 1, 2 until none is found. The cost is the Ootle fee (only obtainable by burning L1 XTM, about 26 hours on mainnet), Ootle signing in the wallet, a small write-once storage contract that needs publishing and an audit, and the risk of network resets on test networks. A public blob also outlives any later leak of the seed. It should be treated as a convenience copy, with the file as the primary way back.
+
+### 17.4 Proposed: deposits recoverable from the chain
+
+Deriving every deposit's and change's blinding factor from the sealing key and the output (as the audit vault does from the audit key) would let a member with `K` recover deposits from the chain alone, removing the relay as a single point of failure for deposit records. Not built.
+
+## 18. The threshold vault option (built; not yet run in a browser or against a node)
+
+A second kind of vault, chosen when the vault is created: one group key shared by Shamir sharing, set up by a distributed key generation (DKG) that no one controls. The multisig vault of sections 3 to 5 stays as it is.
+
+### 18.1 How it differs on chain and in the round
+
+- **On chain** the output script is a single `PushPubKey(group key)`, an ordinary one-key output. n, m, the members and which of them signed are not visible. The multisig script (`CheckMultiSigVerifyAggregatePubKey`) is not used.
+- **Keys.** The DKG gives member i a secret share `s_i` and every member the group key `Y` and all public shares `Y_i = s_i*G`. For any quorum Q of m members, the sum over Q of `lambda_i * s_i` is the group secret, where `lambda_i` is member i's Lagrange coefficient for Q. So each signer's key in a round is `lambda_i * s_i` and the quorum's keys add up to `Y`.
+- **The round is unchanged.** The same commit, reveal, approve, sign and assemble steps run with the weighted share as each member's key, which is the one place the code differs (`signer_public` and `signer_secret` on the policy). The linked signatures, the script offset and the recipient shared secret are built exactly as for multisig. We keep our own three-round signing; we use FROST's key setup and sharing, not its two-round signing (section 16.2, item 6).
+- **Gates.** A multisig vault's script checks each signer's gate signature on chain. A threshold vault's script takes no input, so the signers' approval signatures are checked off chain by every signer and by the assembler, and nothing about them is published.
+- **Policy id.** A threshold policy has its own id string (`outruna-tari-vault-policy-v3-threshold`) covering the threshold, the group key and every public share (and the audit key if there is one). Each member's proof of possession is signed with their share over that id.
+- **Enrolment checks.** The proofs, distinct non-identity shares, a group key distinct from every share and from the audit key, and **every m-subset of the public shares interpolating to exactly the group key**, which holds only if all the shares lie on one polynomial of degree m - 1 through the group key. A record with the group key removed does not parse as a multisig vault, because its proofs are over a different id.
+
+### 18.2 The key generation
+
+It uses the Zcash Foundation `frost-ristretto255` DKG (version 2; NCC audited v0.6.0, including the DKG). Our code only moves bytes in and out (`WasmDkg`, `vault/dkg.rs`). Each member runs one object: publish a round 1 package; from the others' round 1 packages produce one round 2 package per member (each holds a secret share and must reach only its recipient, encrypted); then `finish` checks every share against its sender's commitments and every proof of possession. A bad share or proof fails with an error naming the member. The secret share stays inside the object until the wallet exports it for storage and backup.
+
+### 18.3 What was tested
+
+- The DKG's keys are Tari's keys, and Lagrange-weighted shares add up to the group key for every quorum of 2 of 3, 3 of 5 and 5 of 7 (a feasibility test, in Tari's own arithmetic).
+- A threshold vault spends through the unchanged round for every quorum of 2 of 3, 3 of 5 and 2 of 2, and each result passes the consensus internal-consistency validator. A payment with change works and its change is spendable again. A bad partial signature is blamed on its sender. A member outside the quorum cannot join; a wrong share, or another member's share, cannot bind.
+- Policy tampering is refused: another vault's group key, the group key removed, another threshold, shares swapped, a share and proof taken from another vault, an audit key added, and shares from two different sharings with valid proofs.
+- An end-to-end key setup through `WasmDkg` gives every member the same group key and public shares, and a vault built from it spends. A tampered share fails with `Invalid secret share (member N)` naming the sender; a replayed round 1 package, wrong parameters, missing, extra or garbage input, and members expecting different thresholds are all refused.
+- Removing the Lagrange weighting breaks 4 tests; removing the interpolation check breaks the shares-on-one-polynomial test.
+
+### 18.4 The relay flow and the wallet
+
+The relay needs no new endpoint. A vault is created with `threshold: true` (a flag the relay only records, like `audit`; the two may be combined) and the members' key setup uses ordinary write-once items, each writable only by the slot it names:
+
+| Item | Content |
+| --- | --- |
+| `dkg/slot<i>/r1` | round 1 package (public) and the member's name |
+| `dkg/slot<i>/to<j>` | round 2 package for member j: a secret share, encrypted to j's address key (a second layer under the vault's sealing key) |
+| `dkg/slot<i>/done` | the group key and public shares this member computed, with an address-key signature over their hash |
+| `dkg/slot<i>/proof` | proof of possession of the member's share over the threshold policy id |
+
+Each member refuses to continue unless all n `done` signatures verify against the listed addresses and cover the same key; a member whose signature differs from the first is named. A relay that fed different members different packages would produce different keys and be caught here, and it cannot read a share. The finished policy record is rebuilt by anyone from these items, so it also works after a reload.
+
+In the wallet, "Vault type" at creation chooses between multisig and threshold, with the trade-offs written next to it. A threshold member's share is saved in the browser sealed under a seed-derived key the moment it exists. The vault stays closed to deposits until the member has downloaded a backup, and the backup file carries the share (encrypted under the seed-derived backup key); restoring the file puts the share back.
+
+### 18.5 What was tested, and what is not
+
+- A headless end-to-end run through the real relay: 2-of-3 and 3-of-5 vaults are set up by the key generation and spent through the unchanged payment flow, each result passing consensus validation; all members hold the same group key and none of them signs with it.
+- A member who vouches for a different key is caught and named, and no policy record is produced. After a reload, a member with only the saved share rejoins the finished vault; another member's share and a wallet-derived key are both refused.
+- Relay: the flag is recorded, defaults to off, must be a boolean, and may be combined with the audit flag.
+- **Audit key on a threshold vault.** The audit key is derived from the sealing key exactly as for multisig and is covered by the threshold policy id, so every member's proof of possession commits to it. Rust tests: a payment with change passes consensus validation and the audit secret reads the change and only the change; a signer without the secret refuses change; an audit key equal to the group key, to a member's public share or to the identity is refused; proofs made without the audit key do not enrol a policy that has one. End to end through the relay: a 2-of-3 threshold vault with an audit key publishes a payment with change, and the audit secret reads the deposit and the change. The audit ledger of section 15.3 should work unchanged: it reads amounts with the audit secret and confirms the script through the policy, which for a threshold vault is the single group key. That path has not been run on a threshold vault's real blocks.
+- The wasm grew from 1.82 MB to 1.96 MB with the key generation library.
+- **Resuming an interrupted setup.** The key generation state (the round 1 or round 2 secret package, never both) is saved after each step, sealed in the browser under a key derived from the seed, and restored after a reload; round 2 is never run twice, so the packages sent to other members cannot change. The saved state is deleted once the share is stored. Rust tests reload at every stage and refuse a damaged state; end to end, a setup that reloads at every step still finishes with one group key.
+- **Members on different versions.** A browser whose stored copy of the vault lacks the threshold flag (an older build) takes it from the relay record when the vault is opened. If a member has posted multisig setup items into a threshold vault, the others are told which member to ask to reload, instead of waiting silently.
+- **Relay requests** time out after 15 seconds. Reads are retried up to three times, including after a server error; writes are never retried by the transport, because the flow above decides what to write again.
+
+Not built or not tested:
+
+- **Naming a cheater in a failed setup** depends on the library: a bad share is named (`Invalid secret share (member N)`), but a member who simply never posts is only seen as missing, with no timeout built.
+- **Losing a share.** Without the saved browser copy and the backup file, that member is out of the vault. If fewer than m members still hold shares, the funds are unrecoverable. There is no seed-based recovery, by design of the sharing.
+- **Not tested** in a browser (none of the new screens), against a node, or by anyone outside. The glue around the key generation (message handling, the encryption of round 2 packages, the confirmations) has had no outside review.
+
+## 19. Ootle board: the relay replaced by a contract (built; published on Esmeralda)
+
+This is the first stage of section 14: a vault can choose, at creation, to carry its messages through a contract on Tari Ootle instead of the relay server. It applies to both vault types (multisig and threshold) and to the audit key. The multisig, the round and the L1 transaction are unchanged. The contract is `VaultBoard` (contracts/vault-board), published on Esmeralda as `template_9034f5025a037bbc24b252547966456602566d580f1430ec8d23e3bf2443bb20`. It is not on mainnet.
+
+### 19.1 What the contract enforces
+
+The contract holds no funds and decides nothing about payments. It decides only who may write, and where.
+
+| Rule | Why |
+| --- | --- |
+| Created with the vault id, the L1 network byte and the members' address spend keys in slot order; none of it changes | the board serves exactly one vault and one member list |
+| The vault id is the vault's own, not the board's address | the members' L1 keys are derived from the vault id, so a vault must be able to move to another board, or back to the relay, without changing a key |
+| `bind(slot, generation, nonce, signature)` needs the member's L1 wallet signature over `ootle-bind:<board>:<slot>:<generation>:<key>`, and `<key>` must be the transaction's signer | only the member can bind its place; a copied signature binds nothing; a signature for another board, slot, network or generation is refused |
+| A slot is rebound only with the next generation; a key holds one slot at a time | a member can move to a new Ootle account (a lost key, another wallet), and an old signature cannot be replayed to move it back |
+| Only bound keys may `put`, and a key whose path names a slot (`.../slot<i>/...`) only from that slot's key; a slot number must be written canonically (`slot0` to `slot99`) | strangers cannot write at all, and no member can write in another's name |
+| Each entry is its own record (an NFT the board mints and keeps, never transferable or changeable), numbered from 1 | the board's own state stays small however many entries there are |
+| Values 1 to 64 KiB; at most 1,000,000 entries, and a member at most its share of them | above the relay's 48 KiB; years of payments; one member cannot fill the board for the others |
+| No owner, no admin, open access rules | nobody can change the board after it is made |
+
+The binding signature is the L1 wallet's ordinary message signature (tari_crypto Schnorr with the wallet message-signing domain). The contract checks it with Ootle's point arithmetic and a Blake2b-512 challenge compiled into the template: valid when `s·G = R + e·P`, with `e` the wide reduction of Blake2b-512 over the domain tag, `R`, `P` and the message, each length-prefixed.
+
+Why one record per entry: a component's own state is loaded whole on every call, and on the v0.57 engine a component whose state passes about 190 KiB traps when it loads. One payment with change in a 2-of-3 threshold vault writes about 36 KB, so a board that kept entries in its own state would fill after about three payments. Records are separate substates; the component keeps only counters and one vault reference per thousand records.
+
+### 19.2 What the client checks anyway
+
+The client does not take the contract's or the indexer's word for anything it can check (ootleBoard.ts):
+
+- The board must have been created from the published template, for this vault id, this network, and exactly these members' address keys in this order. Anything else is refused.
+- Every binding's L1 signature is verified again. A board reporting a binding that does not verify, or one key in two places, is refused outright: that would mean a wrong template or a dishonest indexer.
+- An entry is believed only if its slot is in range and any slot its key names is that slot. Of several entries for one key, the first by number wins.
+- A write that fails is checked against the board before anything else happens: if it landed after all, that entry is the answer. So retrying a write after a timeout never writes twice.
+- Everything else is the relay protocol unchanged. Items are sealed under the vault key, and every signature, proof, proposal and the final transaction are verified before anything is acted on. The board order replaces the relay's clock for "first m to join".
+
+### 19.3 What it changes
+
+- No server in the path. Ordering and delivery come from Ootle consensus. A reader trusts an indexer for what it reads; an indexer can withhold or lag, and anything it invents fails 19.2 or the vault protocol.
+- Costs: every write is an Ootle transaction. Measured on Esmeralda: about 0.01 tTARI and 8 to 10 seconds each; creating a board about 0.02 tTARI. Each member needs some Ootle TARI, which today comes from burning L1 XTM.
+- Privacy is worse than the relay. The member addresses (in `meta`) and their keys, the bindings, and the timing and size of every message are public and permanent. The contents stay sealed.
+- A board does not expire and is never cleared. A browser that opens a vault reads every entry it has not seen, so a vault with a long history takes longer to open on a new device.
+
+### 19.4 What was tested, and what was not
+
+- Contract, natively with the Ootle engine test tooling (v0.57.0), against the exact optimised binary that was published:
+  - binding with a real wallet signature;
+  - refusals: wrong key, a copied signature, another board, wrong network byte, a tampered signature, a taken slot, one key for two slots;
+  - moving to a new key by generation, with the old key and old signatures refused;
+  - unbound writers refused; another member's slot refused, including non-canonical slot numbers;
+  - key and size limits; 360 KiB of entries, past the old ceiling; records rolling over to a new vault after 1,000.
+  The binding signatures in these tests are made by tari_crypto's own implementation, so the contract's verifier is checked against an independent one.
+- Mutation checks: making the verifier always pass, leaving the generation unchecked or out of the signed message, leaving the board out of the signed message, allowing non-canonical slot numbers, and letting unbound keys write each make tests fail.
+- Client, end to end with an in-memory board that applies the contract's rules:
+  - a 2-of-3 threshold vault with an audit key completes key setup and publishes a payment with change;
+  - strangers, forged and copied bindings, another member's slot, first-wins, a write that timed out but landed, and moving to a new key;
+  - a lying indexer: another vault, other members, another network, a binding that does not verify, one key in two places, and an entry whose slot disagrees with its key are all refused.
+- Live on Esmeralda, the whole protocol through the board: a 2-of-3 threshold vault with an audit key ran its key setup (18 writes, about 5 minutes) and a payment with change (16 writes, about 4 minutes), and a fresh reader rebuilt the board from the chain alone and found the final transaction. The deposit and the final transaction were not sent to an L1 node in this run.
+- Live on Esmeralda with the real client code: a board created, read back and recognised; a component of another template refused; both refusals before binding; two members bound with real L1 wallet signatures; encrypted entries written and read by a third party; a 40 KiB entry; another member's slot refused by the contract; a member moved to a new key, with the old key refused and its old entries still read.
+- **Not tested:** the wallet screens for this option in a browser. Mainnet (not published there).
+
+### 19.5 Open problems
+
+- Moving a vault to a new board is possible by design (19.1) but has no screen yet: members would need a new invite link.
+- A new device reads the whole board. A checkpoint (a member-signed summary of what came before) would make that faster for vaults with long histories.
 
 ## Appendix A. Relay protocol
 

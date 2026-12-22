@@ -635,15 +635,21 @@ export async function advanceSweep(ctx: VaultCtx, sid: string, opts: AdvanceOpti
   if (opts.assemble && !view.finalTx && view.proposal && receiptOk && view.partials.every((p) => p !== null)) {
     const asm = restoreAssembler(ctx, view, dep);
     try {
-      const tx = asm.finalize(
+      const args = [
         view.proposal,
         view.receipt ?? "",
         `[${view.gates.join(",")}]`,
         `[${view.partials.join(",")}]`,
         `[${view.reveals.join(",")}]`,
         `[${view.commits.join(",")}]`,
-        BigInt(await ctx.tipHeight()),
-      );
+      ] as const;
+      let tx: string;
+      try {
+        tx = asm.finalize(...args, BigInt(await ctx.tipHeight()));
+      } catch (e) {
+        // Say which member's signature did not check out, so the group can restart without them.
+        throw blameFor(ctx, asm, args) ?? e;
+      }
       await ctx.relay.put(`sweep/${sid}/final`, ctx.token, tx);
     } finally {
       asm.free();
@@ -904,6 +910,25 @@ export async function confirmPayment(
 
 // Re-exports used by the UI.
 export { asString };
+
+/** A payment failed because these members' signatures did not verify. `slots` are relay slots. */
+export class BadPartialError extends Error {
+  constructor(readonly slots: number[], names: string[]) {
+    super(`The signature from ${names.join(" and ")} did not check out, so the payment cannot be finished. Start it again without them.`);
+    this.name = "BadPartialError";
+  }
+}
+
+function blameFor(ctx: VaultCtx, asm: { badPartials: (...a: string[]) => string }, args: readonly string[]): BadPartialError | null {
+  try {
+    const bad = JSON.parse(asm.badPartials(...args)) as number[];
+    if (bad.length === 0) return null;
+    const members = bad.map((i) => ctx.setup.members[i]).filter(Boolean);
+    return members.length ? new BadPartialError(members.map((m) => m.slot), members.map((m) => m.label || m.fingerprint)) : null;
+  } catch {
+    return null; // the round itself did not verify: no one can be blamed
+  }
+}
 
 /**
  * Slots of quorum members that have not done the step an unfinished payment is waiting on. A

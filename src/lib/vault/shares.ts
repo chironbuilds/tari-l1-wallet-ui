@@ -1,0 +1,66 @@
+// A threshold vault's secret share (docs section 18). Unlike a multisig key it is random, not derived,
+// so it cannot be recomputed from the seed. It is kept in this browser sealed under a key derived
+// from the wallet seed, and the backup file carries a copy. Lose both and the member is gone from
+// the vault; the other members are unaffected, but if fewer than m remain, the funds are too.
+import type * as Wasm from "@chironbuilder/tari-l1-wasm";
+import { bytesToB64u, hexToBytes, importSecretKey, open, seal } from "./crypto";
+
+type Wallet = InstanceType<typeof Wasm.WasmWallet>;
+
+const PREFIX = "tari-l1-wallet/vault-share/";
+const KIND = "outruna-vault-share-v1";
+
+interface Stored { index: number; sealed: string }
+
+async function keyFor(wallet: Wallet, index: number): Promise<CryptoKey> {
+  return importSecretKey(bytesToB64u(hexToBytes(wallet.vaultBackupKey(index))));
+}
+
+export async function saveShare(wallet: Wallet, index: number, vid: string, shareHex: string): Promise<void> {
+  if (!/^[0-9a-f]{64}$/.test(shareHex)) throw new Error("invalid share");
+  const sealed = await seal(await keyFor(wallet, index), `${KIND}|${vid}|${index}`, { shareHex });
+  localStorage.setItem(PREFIX + vid, JSON.stringify({ index, sealed } satisfies Stored));
+}
+
+/** The stored share, or null if none (or it does not open with this wallet). */
+export async function loadShare(wallet: Wallet, vid: string): Promise<string | null> {
+  try {
+    const raw = localStorage.getItem(PREFIX + vid);
+    if (!raw) return null;
+    const stored = JSON.parse(raw) as Stored;
+    if (!Number.isInteger(stored.index) || typeof stored.sealed !== "string") return null;
+    const opened = await open<{ shareHex: string }>(await keyFor(wallet, stored.index), `${KIND}|${vid}|${stored.index}`, stored.sealed);
+    return /^[0-9a-f]{64}$/.test(opened.shareHex) ? opened.shareHex : null;
+  } catch {
+    return null;
+  }
+}
+
+export function removeShare(vid: string): void {
+  localStorage.removeItem(PREFIX + vid);
+}
+
+// Key generation in progress. Its secrets are as sensitive as the finished share, so they are kept the same
+// way (sealed under a seed-derived key), and removed when the key is finished. This is what lets a page be
+// reloaded in the middle of key setup without losing the vault.
+const DKG_PREFIX = "tari-l1-wallet/vault-dkg/";
+
+export async function saveDkgState(wallet: Wallet, vid: string, stateJson: string): Promise<void> {
+  const sealed = await seal(await keyFor(wallet, 0), `${KIND}-dkg|${vid}`, { stateJson });
+  localStorage.setItem(DKG_PREFIX + vid, sealed);
+}
+
+export async function loadDkgState(wallet: Wallet, vid: string): Promise<string | null> {
+  try {
+    const raw = localStorage.getItem(DKG_PREFIX + vid);
+    if (!raw) return null;
+    const opened = await open<{ stateJson: string }>(await keyFor(wallet, 0), `${KIND}-dkg|${vid}`, raw);
+    return typeof opened.stateJson === "string" ? opened.stateJson : null;
+  } catch {
+    return null;
+  }
+}
+
+export function removeDkgState(vid: string): void {
+  localStorage.removeItem(DKG_PREFIX + vid);
+}

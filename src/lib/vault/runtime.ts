@@ -5,10 +5,15 @@
 // mid-payment means the payment must be re-created. That is the safe failure.
 import * as wasm from "@chironbuilder/tari-l1-wasm";
 import { importSecretKey } from "./crypto";
+import { DkgError, readThresholdSetup, stepDkg, stepProof, type DkgProgress } from "./dkg";
+import { loadDkgState, loadShare, removeDkgState, saveDkgState, saveShare } from "./shares";
 import { bindSigner, deriveAudit, postMyProof, postMyPub, readSetup, type AuditKeys, type Setup, type VaultCtx } from "./flow";
-import { bindMessage, claimMySlot, fetchVaultKey, sign } from "./membership";
-import { DEFAULT_RELAY, VaultRelay } from "./relay";
-import type { StoredVault } from "./storage";
+import { bindMessage, claimMySlot, fetchVaultKey, sign, spendKeyOf } from "./membership";
+import { DEFAULT_RELAY, VaultRelay, readVaultMeta, type VaultMeta } from "./relay";
+import { OotleVaultRelay } from "./ootleBoard";
+import { L1_NETWORK_BYTE, VAULT_BOARD_TEMPLATE, ootleBoardChain, readBoard } from "./ootleChain";
+import { indexerUrlFor, toOotleNetwork, type NetworkName, type OotleAccount } from "@chironbuilder/ootle-sdk";
+import { saveVault, type StoredVault } from "./storage";
 import { rpcSubmit, rpcTip } from "../rpc";
 
 const RELAY_KEY = "tari-l1-wallet/vault-relay";
@@ -43,6 +48,13 @@ export interface Unlocked {
   sealingKey: string | null;
   /** Present once the group is complete and the signer is bound. */
   ctx: VaultCtx | null;
+  /** Threshold vaults only: this page's key generation (its secrets live in memory), and how far it has got. */
+  dkg?: InstanceType<typeof wasm.WasmDkg>;
+  progress?: DkgProgress;
+  /** Threshold vaults: members whose page is running the multisig setup, so is probably an older build. */
+  staleSlots?: number[];
+  /** Set when key generation failed; the vault must not be used. */
+  failed?: { message: string; slots: number[] };
 }
 
 const unlocked = new Map<string, Unlocked>();
@@ -55,12 +67,36 @@ export function getUnlocked(vid: string): Unlocked | undefined {
  * Opens a vault with the member's wallet: the signing key and relay token come from the seed, and the
  * sealing key is opened with the wallet's address key (it may not have arrived yet; see refreshSetup).
  */
-export async function unlockVault(vault: StoredVault, wallet: Wallet): Promise<Unlocked> {
-  const old = unlocked.get(vault.vid);
+/** The member's Ootle account, needed only for a vault whose messages go through an Ootle board. */
+export type OotleSide = { account: OotleAccount } | null;
+
+export async function unlockVault(stored: StoredVault, wallet: Wallet, ootle: OotleSide = null): Promise<Unlocked> {
+  const old = unlocked.get(stored.vid);
   old?.signer.free();
-  const token = await claimMySlot(relayBase(), vault.vid, vault.slot, wallet);
-  const signer = wasm.WasmVaultSigner.fromWallet(wallet, vault.vid);
+  if (stored.backend === "ootle") return unlockBoardVault(stored, wallet, ootle);
+  const token = await claimMySlot(relayBase(), stored.vid, stored.slot, wallet);
+  // The vault's kind is fixed by the relay's record. A copy saved by an older build (or one that never knew
+  // about threshold vaults) must not keep using the multisig setup, or it would wait for members who are
+  // running the key generation and the vault would never finish.
+  let vault = stored;
+  try {
+    const meta = await readVaultMeta(relayBase(), stored.vid);
+    if (meta.threshold === true && !stored.threshold) {
+      vault = { ...stored, threshold: true };
+      saveVault(vault);
+    }
+  } catch {
+    /* the relay is unreachable; carry on with what is stored */
+  }
+  // A threshold vault signs with its stored share. Before the share exists (key setup under way) the
+  // wallet-derived signer is a placeholder that is never bound to a policy.
+  const share = vault.threshold ? await loadShare(wallet, vault.vid) : null;
+  const signer = share ? wasm.WasmVaultSigner.fromSecretKeyHex(vault.network, share) : wasm.WasmVaultSigner.fromWallet(wallet, vault.vid);
   const relay = new VaultRelay(relayBase(), vault.vid, null);
+  return finishUnlock(vault, wallet, token, signer, relay);
+}
+
+async function finishUnlock(vault: StoredVault, wallet: Wallet, token: string, signer: Unlocked["signer"], relay: VaultRelay): Promise<Unlocked> {
   const entry: Unlocked = { vault, token, wallet, signer, relay, audit: null, sealingKey: null, ctx: null };
   const key = await fetchVaultKey(wallet, relay, vault.slot);
   if (key) {
@@ -69,6 +105,58 @@ export async function unlockVault(vault: StoredVault, wallet: Wallet): Promise<U
   }
   unlocked.set(vault.vid, entry);
   return entry;
+}
+
+/** The vault description a board was created with. Refused unless it is complete and consistent. */
+export function parseBoardMeta(text: string, network: string): VaultMeta {
+  const v = JSON.parse(text) as Partial<VaultMeta> & { kind?: string };
+  const n = Number(v.n), m = Number(v.m);
+  if (v.kind !== "outruna-vault-board-v1" || !Number.isInteger(n) || !Number.isInteger(m) || m < 2 || m > n || n > 12) throw new Error("This is not a vault board.");
+  if (v.network !== network || !Array.isArray(v.addresses) || v.addresses.length !== n || new Set(v.addresses).size !== n) throw new Error("This vault board is not valid.");
+  return { m, n, network, addresses: v.addresses.map(String), audit: v.audit === true, threshold: v.threshold === true, claimed: [] };
+}
+
+export const boardMetaText = (p: { m: number; n: number; network: string; addresses: string[]; audit?: boolean; threshold?: boolean }) =>
+  JSON.stringify({ kind: "outruna-vault-board-v1", m: p.m, n: p.n, network: p.network, addresses: p.addresses, audit: !!p.audit, threshold: !!p.threshold });
+
+/** Everything needed to talk to a vault's board, checked. */
+export async function openBoard(stored: StoredVault, wallet: Wallet | null, ootle: { account: OotleAccount }) {
+  const network = stored.network as NetworkName;
+  const template = VAULT_BOARD_TEMPLATE[network] ?? "";
+  if (!template) throw new Error("Ootle vaults are not available on this network yet.");
+  if (!stored.board) throw new Error("This vault's board address is missing. Open it again from its invite link.");
+  const indexer = indexerUrlFor(toOotleNetwork(network));
+  const st = await readBoard(indexer, stored.board, template);
+  const meta = parseBoardMeta(st.meta, stored.network);
+  const memberKeys = meta.addresses.map((a) => spendKeyOf(wasm, a) ?? "");
+  if (memberKeys.some((k) => !k)) throw new Error("This vault board lists an address that is not valid.");
+  const chain = await ootleBoardChain(ootle.account, indexer, stored.board, template);
+  const relay = new OotleVaultRelay(chain, stored.vid, null, {
+    meta,
+    memberKeys,
+    network: L1_NETWORK_BYTE[network] ?? -1,
+    slot: stored.slot,
+    verify: (a, p, msg, nonce, sig) => wasm.verifyVaultMember(a, p, msg, nonce, sig),
+    sign: wallet ? (message) => sign(wallet, "bind", message) : null,
+  });
+  await relay.refresh(); // refuses a board that is not exactly this vault's
+  return { meta, relay };
+}
+
+async function unlockBoardVault(stored: StoredVault, wallet: Wallet, ootle: OotleSide): Promise<Unlocked> {
+  if (!ootle) throw new Error("This vault runs on Ootle. Open the Ootle (L2) side of your wallet once, then open the vault again.");
+  const { meta, relay } = await openBoard(stored, wallet, ootle);
+  if (meta.m !== stored.m || meta.n !== stored.n || meta.addresses.findIndex((a) => spendKeyOf(wasm, a) === wallet.publicSpendKeyHex) !== stored.slot) {
+    throw new Error("This vault board does not match the vault saved in this browser.");
+  }
+  const vault: StoredVault = meta.threshold && !stored.threshold ? { ...stored, threshold: true } : stored;
+  if (vault !== stored) saveVault(vault);
+  // Bind this wallet's Ootle key to its place (once, or again if the key changed). Until then the contract
+  // refuses its writes.
+  await relay.bindSlot((message) => sign(wallet, "bind", message));
+  const share = vault.threshold ? await loadShare(wallet, vault.vid) : null;
+  const signer = share ? wasm.WasmVaultSigner.fromSecretKeyHex(vault.network, share) : wasm.WasmVaultSigner.fromWallet(wallet, vault.vid);
+  return finishUnlock(vault, wallet, "", signer, relay);
 }
 
 export function lockAllVaults(): void {
@@ -88,6 +176,12 @@ export async function refreshSetup(entry: Unlocked): Promise<Setup> {
     entry.sealingKey = key;
   }
   const meta = await entry.relay.meta();
+  if (vault.threshold) {
+    // As for a multisig vault, the audit key pair comes from the sealing key so every member computes the same one.
+    if (meta.audit && !entry.audit && entry.sealingKey) entry.audit = deriveAudit(wasm, vault.network, vault.vid, entry.sealingKey);
+    if (meta.audit && !entry.audit) throw new Error("the vault key has not reached this wallet yet");
+    return refreshThreshold(entry, meta.addresses);
+  }
   // An audit vault's key pair comes from the sealing key, so every member computes the same one.
   if (meta.audit && !entry.audit && entry.sealingKey) entry.audit = deriveAudit(wasm, vault.network, vault.vid, entry.sealingKey);
   if (meta.audit && !entry.audit) throw new Error("the vault key has not reached this wallet yet");
@@ -119,6 +213,84 @@ export async function refreshSetup(entry: Unlocked): Promise<Setup> {
       setup,
       myIndex,
       audit: entry.audit ?? undefined,
+      tipHeight: async () => (await rpcTip()).height,
+      submit: async (txJson) => {
+        const out = await rpcSubmit(txJson);
+        return { accepted: out.accepted, result: out.result };
+      },
+    };
+  } else if (entry.ctx) {
+    entry.ctx.setup = setup;
+  }
+  return setup;
+}
+
+/** Key setup and binding for a threshold vault (docs section 18). */
+async function refreshThreshold(entry: Unlocked, addresses: string[]): Promise<Setup> {
+  const { vault } = entry;
+  if (entry.failed) throw new Error(entry.failed.message);
+  const common = { wasm, vid: vault.vid, network: vault.network, m: vault.m, n: vault.n, addresses, auditPublicHex: entry.audit?.publicHex };
+  const haveShare = await loadShare(entry.wallet, vault.vid);
+  const params = { ...common, relay: entry.relay, token: entry.token, slot: vault.slot };
+  if (haveShare) {
+    // Share already saved (a reload, a restore, or an earlier poll): only the proof step is left.
+    try {
+      entry.progress = await stepProof(params, entry.signer);
+    } catch (e) {
+      if (e instanceof DkgError) entry.failed = { message: e.message, slots: e.slots };
+      throw e;
+    }
+  } else {
+    if (!entry.dkg) {
+      // Carry on from a saved state after a reload; otherwise start the key generation.
+      const saved = await loadDkgState(entry.wallet, vault.vid);
+      let restored: InstanceType<typeof wasm.WasmDkg> | null = null;
+      if (saved) {
+        try { restored = wasm.WasmDkg.fromState(saved); } catch { restored = null; }
+      }
+      entry.dkg = restored ?? new wasm.WasmDkg(vault.network, vault.slot + 1, vault.n, vault.m);
+    }
+    const dkgNow = entry.dkg;
+    const holder: { current: typeof entry.signer | null } = { current: null };
+    try {
+      entry.progress = await stepDkg(
+        { ...common, wallet: entry.wallet, relay: entry.relay, token: entry.token, slot: vault.slot, label: vault.me },
+        dkgNow,
+        holder,
+        async () => { if (!holder.current) await saveDkgState(entry.wallet, vault.vid, dkgNow.exportState()); },
+      );
+    } catch (e) {
+      if (e instanceof DkgError) entry.failed = { message: e.message, slots: e.slots };
+      throw e;
+    }
+    // The share is saved the moment it exists, before anything else depends on it.
+    if (holder.current) {
+      await saveShare(entry.wallet, 0, vault.vid, holder.current.exportSecretKeyHex());
+      entry.signer.free();
+      entry.signer = holder.current;
+      removeDkgState(vault.vid);
+      entry.dkg.free();
+      entry.dkg = undefined;
+    }
+  }
+  // A member whose page predates threshold vaults posts the multisig setup instead of joining the key
+  // generation. Say so, rather than leave everyone waiting without a reason.
+  if (entry.progress && entry.progress.waitingOn.length > 0) {
+    try {
+      const old = await entry.relay.items("setup/");
+      entry.staleSlots = entry.progress.waitingOn.filter((s) => `setup/slot${s}/pub` in old);
+    } catch {
+      /* only a hint */
+    }
+  } else {
+    entry.staleSlots = undefined;
+  }
+  const setup = await readThresholdSetup({ ...common, relay: entry.relay });
+  if (setup.record && !entry.ctx) {
+    const myIndex = bindSigner(entry.signer, setup, entry.audit?.secretHex);
+    entry.ctx = {
+      wasm, relay: entry.relay, vid: vault.vid, network: vault.network, m: vault.m, n: vault.n, slot: vault.slot,
+      token: entry.token, signer: entry.signer, setup, myIndex, audit: entry.audit ?? undefined,
       tipHeight: async () => (await rpcTip()).height,
       submit: async (txJson) => {
         const out = await rpcSubmit(txJson);

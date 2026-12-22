@@ -38,6 +38,53 @@ export class WasmBurnBuilder {
 }
 
 /**
+ * One member's side of the key generation.
+ */
+export class WasmDkg {
+    free(): void;
+    [Symbol.dispose](): void;
+    /**
+     * The secret share (hex), to be stored encrypted and backed up. Only after `finish`.
+     */
+    exportShare(): string;
+    /**
+     * The state needed to carry on after a page reload (hex and JSON; **secret**: store it sealed, as a
+     * share would be). Not available once the key is finished (the share is exported instead).
+     */
+    exportState(): string;
+    /**
+     * Takes everyone else's round 1 packages and the round 2 packages addressed to this member
+     * (both as `{"<sender identifier>": hex}`). Checks every share against its sender's commitments and
+     * every proof of possession. On success returns the public result as
+     * `{"groupKeyHex": ..., "sharesHex": [public share of identifier 1, 2, ...]}`; the secret share stays
+     * inside this object. On failure the error names the member whose package was bad.
+     */
+    finish(round1_json: string, round2_json: string): string;
+    /**
+     * Restores a member's key generation from `exportState`.
+     */
+    static fromState(state: string): WasmDkg;
+    /**
+     * `identifier` is this member's slot + 1.
+     */
+    constructor(network: string, identifier: number, n: number, m: number);
+    /**
+     * This member's public round 1 package (hex), to be broadcast.
+     */
+    round1Package(): string;
+    /**
+     * Takes everyone else's round 1 packages as `{"<identifier>": hex}` and returns the round 2 packages as
+     * `{"<recipient identifier>": hex}`. Each must reach only its recipient, encrypted.
+     */
+    round2(round1_json: string): string;
+    /**
+     * The round 2 packages already produced (JSON as `round2` returns it), or an empty string.
+     */
+    round2Output(): string;
+    readonly network: string;
+}
+
+/**
  * A pending GGBP-1 proof request, bound to one wallet, one origin and one challenge.
  *
  * Flow: `WasmWallet.ggbp1Request` → `addCandidate` for each spendable output → `prepare` (returns
@@ -289,6 +336,12 @@ export class WasmVaultAssembler {
     free(): void;
     [Symbol.dispose](): void;
     /**
+     * Names the members whose partial signature does not verify, as a JSON array of policy member
+     * indexes (empty when all verify). Fails if the round itself does not verify. Public data only;
+     * it does not use or consume the one-time nonces, so it is safe to call after a failed `finalize`.
+     */
+    badPartials(proposal_json: string, receipt_json: string, gates_json: string, partials_json: string, reveals_json: string, commitments_json: string): string;
+    /**
      * The new vault deposit created by a finished sweep's change output, as
      * `{outputJson, inputMaskHex, valueMicro}`, or nothing if the sweep had no change. The output
      * is verified to be locked to this policy and to open to the session's change terms.
@@ -408,6 +461,11 @@ export class WasmVaultSigner {
      * Signs a proof of possession over the policy enrollment id.
      */
     enrollmentProof(members_json: string, threshold: number): string;
+    /**
+     * A member's proof of possession for a threshold policy: signed with this signer's share over the
+     * threshold policy id, which covers the group key and every public share. `audit_key_hex` may be empty.
+     */
+    enrollmentProofThreshold(shares_json: string, threshold: number, group_key_hex: string, audit_key_hex: string): string;
     /**
      * As `enrollmentProof`, for a policy that carries an audit public key.
      */
@@ -582,6 +640,18 @@ export class WasmWallet {
      * Signs a vault membership message (`purpose` is `item` or `bind`) with the wallet's spend key.
      */
     signVaultMember(purpose: string, message: string): string;
+    /**
+     * The public name of this wallet's `index`-th backup: a hash that links to neither the vault nor the
+     * address, so a stored backup cannot be tied to its owner by anyone who lacks the seed. A restoring
+     * wallet does not know its vault ids, so it tries index 0, 1, 2 until it finds none.
+     */
+    vaultBackupId(index: number): string;
+    /**
+     * The key that encrypts this wallet's `index`-th vault backup. Derived from the seed with a
+     * one-way, domain-separated hash, so the same seed always gets the same key back, it is unrelated
+     * to every signing key, and it is never stored. Returns 32 bytes as hex.
+     */
+    vaultBackupKey(index: number): string;
     /**
      * The member's relay write token for one vault (32 bytes, hex), calculated from the wallet seed
      * and the vault id. The relay stores only its hash, so it is never handed out and can always be

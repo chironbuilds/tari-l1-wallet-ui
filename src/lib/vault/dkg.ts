@@ -1,0 +1,262 @@
+// Key setup for a threshold vault (docs section 18). Pure of React and the DOM.
+//
+// Every member runs the audited FROST key generation through `WasmDkg`; the relay only carries
+// messages. Layout under the vault's relay mailbox, each item written by the member named in its key:
+//   dkg/slot<i>/r1        round 1 package (public) and display name
+//   dkg/slot<i>/to<j>     round 2 package for member j: a secret share, encrypted to j's address key
+//   dkg/slot<i>/done      the key this member computed, signed with its address key
+//   dkg/slot<i>/proof     proof of possession of its share over the threshold policy id
+// A member's identifier in the key generation is its slot + 1, and its policy index is its slot.
+//
+// The relay cannot read a share (it is wrapped to the recipient's address) and cannot move anyone
+// to a different key without being caught: every member signs the key it computed and every other
+// member refuses unless all n signatures cover the same key.
+import type * as Wasm from "@chironbuilder/tari-l1-wasm";
+import { bytesToB64u, hexToBytes, importSecretKey, open, seal } from "./crypto";
+import { POLICY_KIND, fingerprintOf, type Setup, type MemberInfo } from "./flow";
+import { sign } from "./membership";
+import type { VaultRelay } from "./relay";
+
+type WasmModule = typeof Wasm;
+type Wallet = InstanceType<WasmModule["WasmWallet"]>;
+type SigJson = { nonceHex: string; signatureHex: string };
+
+/** The key setup failed. `slots` are the members the evidence points at (may be empty). */
+export class DkgError extends Error {
+  constructor(message: string, public slots: number[] = []) {
+    super(message);
+  }
+}
+
+export interface DkgParams {
+  wasm: WasmModule;
+  wallet: Wallet;
+  relay: VaultRelay;
+  token: string;
+  vid: string;
+  network: string;
+  m: number;
+  n: number;
+  slot: number;
+  addresses: string[];
+  label: string;
+  /** The vault's audit public key, for a vault that has one (derived from the sealing key). */
+  auditPublicHex?: string;
+}
+
+const r1Key = (s: number) => `dkg/slot${s}/r1`;
+const toKey = (from: number, to: number) => `dkg/slot${from}/to${to}`;
+const doneKey = (s: number) => `dkg/slot${s}/done`;
+const proofKey = (s: number) => `dkg/slot${s}/proof`;
+const wrapContext = (vid: string, from: number, to: number) => `vault:${vid}:dkg:${from}:to:${to}`;
+const aesFromShared = (sharedHex: string) => importSecretKey(bytesToB64u(hexToBytes(sharedHex)));
+const HEX = /^[0-9a-f]+$/;
+
+interface DonePayload {
+  groupKeyHex: string;
+  sharesHex: string[];
+  hash: string;
+  sig: SigJson;
+}
+
+function resultHash(wasm: WasmModule, p: Pick<DkgParams, "vid" | "network" | "m" | "n">, groupKeyHex: string, sharesHex: string[]): string {
+  const text = `outruna-vault-dkg-result-v1|${p.vid}|${p.network}|${p.m}|${p.n}|${groupKeyHex}|${sharesHex.join(",")}`;
+  return wasm.blake2b256Hex(new TextEncoder().encode(text));
+}
+
+const doneMessage = (vid: string, hash: string) => `dkg-done:${vid}:${hash}`;
+
+const missing = (n: number, has: (s: number) => boolean) => [...Array(n).keys()].filter((s) => !has(s));
+
+function blamed(message: string, n: number): number[] {
+  const hit = /member (\d+)/.exec(message);
+  if (!hit) return [];
+  const slot = Number(hit[1]) - 1;
+  return slot >= 0 && slot < n ? [slot] : [];
+}
+
+export type DkgProgress = { stage: "round1" | "round2" | "confirm" | "proofs" | "done"; have: number; of: number; /** Members (slots) whose part is still missing. */ waitingOn: number[] };
+
+type Dkg = InstanceType<WasmModule["WasmDkg"]>;
+type Signer = InstanceType<WasmModule["WasmVaultSigner"]>;
+
+/**
+ * Advances this member's side of the key setup as far as the relay's state allows. Safe to call
+ * repeatedly. `dkg` is this page's `WasmDkg`; its secrets exist only in memory, so a reload during
+ * setup cannot be resumed and the vault must be created again. The member's share signer is placed in
+ * `shareSigner.current` once the key is computed.
+ */
+export async function stepDkg(
+  p: DkgParams,
+  dkg: Dkg,
+  shareSigner: { current: Signer | null },
+  /** Called to save `dkg.exportState()` before anything it produced is posted. */
+  persist: () => Promise<void> = async () => {},
+): Promise<DkgProgress> {
+  const { wasm, relay, n, slot } = p;
+  await persist();
+  const items = (await relay.items("dkg/")) as Record<string, any>;
+
+  // Round 1: publish mine, wait for everyone's.
+  const interrupted = () => new DkgError("This key setup was interrupted (the page was reloaded) and cannot be resumed. Create the vault again.");
+  if (!items[r1Key(slot)]) {
+    const ok = await relay.put(r1Key(slot), p.token, { pkg: dkg.round1Package(), label: p.label.slice(0, 40) });
+    if (!ok) throw interrupted();
+  } else if (items[r1Key(slot)].pkg !== dkg.round1Package()) {
+    // Posted by an earlier page of mine whose secrets are gone.
+    throw interrupted();
+  }
+  const r1: Record<number, string> = { [slot]: dkg.round1Package() };
+  for (let s = 0; s < n; s++) {
+    const item = items[r1Key(s)];
+    if (s !== slot && item && typeof item.pkg === "string" && HEX.test(item.pkg) && item.pkg.length < 4096) r1[s] = item.pkg;
+  }
+  const haveR1 = Object.keys(r1).length;
+  if (haveR1 < n) return { stage: "round1", have: haveR1, of: n, waitingOn: missing(n, (s) => s in r1) };
+
+  // Round 2: one encrypted package for every other member.
+  const othersR1 = Object.fromEntries(
+    Object.entries(r1).filter(([s]) => Number(s) !== slot).map(([s, v]) => [String(Number(s) + 1), v]),
+  );
+  const firstOther = (slot + 1) % n;
+  if (!items[toKey(slot, firstOther)]) {
+    let out: Record<string, string>;
+    try {
+      // After a reload the packages may already have been made; round 2 itself must not run twice.
+      const made = dkg.round2Output();
+      out = JSON.parse(made || dkg.round2(JSON.stringify(othersR1)));
+      if (!made) await persist();
+    } catch (e) {
+      const text = String((e as Error).message ?? e);
+      throw new DkgError(text, blamed(text, n));
+    }
+    for (const [idText, pkg] of Object.entries(out)) {
+      const to = Number(idText) - 1;
+      const wrapped = JSON.parse(wasm.vaultWrapSecret(p.addresses[to], wrapContext(p.vid, slot, to))) as { ephemeralPubHex: string; sharedHex: string };
+      const c = await seal(await aesFromShared(wrapped.sharedHex), `${p.vid}|${toKey(slot, to)}`, { pkg });
+      await relay.put(toKey(slot, to), p.token, { e: wrapped.ephemeralPubHex, c });
+    }
+  }
+
+  // Open what was sent to me.
+  const inbox: Record<string, string> = {};
+  for (let s = 0; s < n; s++) {
+    if (s === slot) continue;
+    const item = items[toKey(s, slot)];
+    if (!item || typeof item.e !== "string" || !/^[0-9a-f]{64}$/.test(item.e) || typeof item.c !== "string") continue;
+    try {
+      const shared = p.wallet.vaultUnwrapSecret(item.e, wrapContext(p.vid, s, slot));
+      const opened = await open<{ pkg: string }>(await aesFromShared(shared), `${p.vid}|${toKey(s, slot)}`, item.c);
+      if (typeof opened.pkg !== "string" || !HEX.test(opened.pkg) || opened.pkg.length >= 4096) throw new Error("bad");
+      inbox[String(s + 1)] = opened.pkg;
+    } catch {
+      throw new DkgError(`Member ${s + 1} sent you a share that could not be opened.`, [s]);
+    }
+  }
+  if (Object.keys(inbox).length < n - 1) return { stage: "round2", have: Object.keys(inbox).length, of: n - 1, waitingOn: missing(n, (s) => s === slot || String(s + 1) in inbox) };
+
+  // Round 3: check every share and proof, keep the result and sign it with the address key.
+  if (!shareSigner.current) {
+    let result: { groupKeyHex: string; sharesHex: string[] };
+    try {
+      result = JSON.parse(dkg.finish(JSON.stringify(othersR1), JSON.stringify(inbox)));
+    } catch (e) {
+      const text = String((e as Error).message ?? e);
+      throw new DkgError(text, blamed(text, n));
+    }
+    shareSigner.current = wasm.WasmVaultSigner.fromSecretKeyHex(p.network, dkg.exportShare());
+    if (!items[doneKey(slot)]) {
+      const hash = resultHash(wasm, p, result.groupKeyHex, result.sharesHex);
+      const payload: DonePayload = { groupKeyHex: result.groupKeyHex, sharesHex: result.sharesHex, hash, sig: sign(p.wallet, "bind", doneMessage(p.vid, hash)) };
+      await relay.put(doneKey(slot), p.token, payload);
+      items[doneKey(slot)] = payload;
+    }
+  }
+
+  return stepProof(p, shareSigner.current);
+}
+
+/**
+ * The last part of key setup, which needs only this member's share (so it also runs after a reload):
+ * wait until every member has vouched for the same key, then publish my proof of possession.
+ */
+export async function stepProof(p: Omit<DkgParams, "label" | "wallet"> & { wallet?: Wallet }, signer: Signer): Promise<DkgProgress> {
+  const { relay, n, slot } = p;
+  const items = (await relay.items("dkg/")) as Record<string, any>;
+  // Everyone must have computed the same key, each vouching with their own address key.
+  const done = readDone(p, items);
+  if (done.mismatch.length) throw new DkgError("Members did not end up with the same key. Do not use this vault.", done.mismatch);
+  if (done.have < n) return { stage: "confirm", have: done.have, of: n, waitingOn: missing(n, (s) => !!items[doneKey(s)]) };
+  // My share must be the one the agreed key lists for me.
+  if (done.sharesHex[slot] !== signer.publicKeyHex) throw new DkgError("The agreed key does not list your share. Do not use this vault.", [slot]);
+
+  // Proof of possession of my share, over the id that covers the key and every public share.
+  if (!items[proofKey(slot)]) {
+    const proof = JSON.parse(signer.enrollmentProofThreshold(JSON.stringify(done.sharesHex), p.m, done.groupKeyHex, p.auditPublicHex ?? "")) as SigJson;
+    await relay.put(proofKey(slot), p.token, proof);
+    items[proofKey(slot)] = proof;
+  }
+  const proofs = [...Array(n).keys()].filter((s) => items[proofKey(s)]).length;
+  return proofs < n
+    ? { stage: "proofs", have: proofs, of: n, waitingOn: missing(n, (s) => !!items[proofKey(s)]) }
+    : { stage: "done", have: n, of: n, waitingOn: [] };
+}
+
+function readDone(p: Pick<DkgParams, "wasm" | "vid" | "network" | "m" | "n" | "addresses">, items: Record<string, any>) {
+  const { wasm, n } = p;
+  let have = 0;
+  const mismatch: number[] = [];
+  let groupKeyHex = "";
+  let sharesHex: string[] = [];
+  let hash = "";
+  for (let s = 0; s < n; s++) {
+    const d = items[doneKey(s)] as DonePayload | undefined;
+    if (!d || typeof d.hash !== "string" || !Array.isArray(d.sharesHex) || d.sharesHex.length !== n || typeof d.groupKeyHex !== "string") continue;
+    let genuine = false;
+    try {
+      genuine =
+        d.hash === resultHash(wasm, p, d.groupKeyHex, d.sharesHex) &&
+        wasm.verifyVaultMember(p.addresses[s], "bind", doneMessage(p.vid, d.hash), d.sig.nonceHex, d.sig.signatureHex);
+    } catch {
+      genuine = false;
+    }
+    if (!genuine) { mismatch.push(s); continue; }
+    if (!hash) { hash = d.hash; groupKeyHex = d.groupKeyHex; sharesHex = d.sharesHex; }
+    else if (d.hash !== hash) mismatch.push(s);
+    have++;
+  }
+  return { have, mismatch, groupKeyHex, sharesHex };
+}
+
+/**
+ * Reads the finished setup without the key generation object, so it also works after a reload.
+ * `record` is set only once all n confirmations agree and all n proofs are there.
+ */
+export async function readThresholdSetup(p: Pick<DkgParams, "wasm" | "relay" | "vid" | "network" | "m" | "n" | "addresses" | "auditPublicHex">): Promise<Setup> {
+  const { wasm, relay, n, m } = p;
+  const items = (await relay.items("dkg/")) as Record<string, any>;
+  const done = readDone(p, items);
+  const proofSlots = [...Array(n).keys()].filter((s) => items[proofKey(s)]);
+  const agreed = done.sharesHex.length === n && done.mismatch.length === 0 && done.have === n;
+  const members: MemberInfo[] = agreed
+    ? done.sharesHex.map((publicKeyHex, s) => ({
+        publicKeyHex,
+        label: String(items[r1Key(s)]?.label ?? "").slice(0, 40),
+        slot: s,
+        fingerprint: fingerprintOf(wasm, publicKeyHex),
+      }))
+    : [];
+  let record: string | null = null;
+  if (members.length === n && proofSlots.length === n) {
+    record = JSON.stringify({
+      kind: POLICY_KIND,
+      network: p.network,
+      threshold: m,
+      members: members.map((x) => ({ publicKeyHex: x.publicKeyHex })),
+      groupKeyHex: done.groupKeyHex,
+      ...(p.auditPublicHex ? { auditKeyHex: p.auditPublicHex } : {}),
+      proofs: members.map((x) => items[proofKey(x.slot)]),
+    });
+  }
+  return { members, joined: members.length, proofs: proofSlots.length, record, proofSlots };
+}

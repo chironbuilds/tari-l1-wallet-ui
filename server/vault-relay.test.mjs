@@ -195,3 +195,16 @@ test("the audit flag is recorded, defaults to off, and must be a boolean", () =>
   assert.equal(meta(make({ audit: false })[1].vid).audit, false);
   for (const bad of ["true", 1, null, {}]) assert.equal(make({ audit: bad })[0], 400, `audit=${JSON.stringify(bad)} accepted`);
 });
+
+test("the threshold flag is recorded, defaults to off, must be a boolean, and may be combined with the audit flag", () => {
+  const relay = createRelay({ now: () => 1_000_000, verifyMember });
+  const addresses = Array.from({ length: 3 }, address);
+  const make = (extra) => relay.handle("POST", "/api/vault/create", {}, JSON.stringify({ m: 2, n: 3, network: "esmeralda", addresses, ...extra }), "ip" + Math.random());
+  const meta = (vid) => relay.handle("GET", `/api/vault/${vid}/meta`, {}, "", "ip1")[1];
+  assert.equal(meta(make({})[1].vid).threshold, false);
+  assert.equal(meta(make({ threshold: true })[1].vid).threshold, true);
+  for (const bad of ["true", 1, null, {}]) assert.equal(make({ threshold: bad })[0], 400, `threshold=${JSON.stringify(bad)} accepted`);
+  const both = make({ threshold: true, audit: true });
+  assert.equal(both[0], 200);
+  assert.deepEqual([meta(both[1].vid).threshold, meta(both[1].vid).audit], [true, true]);
+});

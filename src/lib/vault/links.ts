@@ -3,7 +3,7 @@
 import { b64uToBytes, bytesToB64u } from "./crypto";
 
 export type VaultLink =
-  | { t: "invite"; vid: string; label?: string }
+  | { t: "invite"; vid: string; label?: string; board?: string }
   | { t: "receipt"; vid: string; sid: string; rtoken: string; rkey: string }
   | { t: "sweep"; vid: string; sid: string };
 
@@ -27,7 +27,9 @@ export function parseLink(input: string): VaultLink | null {
     const vid = String(v.vid);
     if (!/^[0-9a-f]{64}$/.test(vid)) return null;
     if (v.t === "invite") {
-      return { t: "invite", vid, label: typeof v.label === "string" ? v.label.slice(0, 40) : undefined };
+      const board = typeof v.board === "string" && /^component_[0-9a-f]{64}$/.test(v.board) ? v.board : undefined;
+      if (v.board !== undefined && !board) return null;
+      return { t: "invite", vid, label: typeof v.label === "string" ? v.label.slice(0, 40) : undefined, ...(board ? { board } : {}) };
     }
     if (v.t === "receipt") {
       if (!/^[0-9a-f]{16}$/.test(String(v.sid)) || !/^[0-9a-f]{64}$/.test(String(v.rtoken)) || !KEY.test(String(v.rkey))) return null;
