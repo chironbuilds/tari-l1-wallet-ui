@@ -1340,8 +1340,42 @@ export async function readBook(ctx: VaultCtx): Promise<{ deposits: Deposit[]; pa
   payments.sort((a, b) => b.createdAt - a.createdAt);
   const changes = payments.map((p) => (p.sweep ? changeDepositOf(ctx, p.sweep) : null)).filter((x): x is Deposit => !!x);
   const byId = new Map<string, Deposit>();
-  for (const x of [...d, ...changes]) if (!ctx.spent?.has(x.id)) byId.set(x.id, x);
-  return { deposits: [...byId.values()], payments };
+  for (const x of [...d, ...changes]) byId.set(x.id, x);
+  return { deposits: onePerOutput(ctx, [...byId.values()], payments), payments };
+}
+
+/**
+ * One record per chain output. Any member can post a valid copy of a real deposit under a new id; counted
+ * twice it would show money the vault does not have. Kept from each group: the records a payment (not
+ * cancelled) uses, else one change record (it comes from a sent payment), else the oldest. A group with a
+ * record this browser found spent is dropped whole: it is one output.
+ */
+function onePerOutput(ctx: Pick<VaultCtx, "wasm" | "network" | "spent">, deposits: Deposit[], payments: PaymentSummary[]): Deposit[] {
+  const used = new Set(payments.filter((p) => p.phase !== "cancelled").map((p) => p.depositId));
+  const groups = new Map<string, Deposit[]>();
+  for (const x of deposits) {
+    let key: string;
+    try {
+      key = ctx.wasm.vaultOutputHash(ctx.network, x.outputJson);
+    } catch {
+      key = `unreadable:${x.id}`;
+    }
+    const g = groups.get(key);
+    if (g) g.push(x);
+    else groups.set(key, [x]);
+  }
+  const out: Deposit[] = [];
+  for (const g of groups.values()) {
+    if (g.some((x) => ctx.spent?.has(x.id))) continue;
+    const inUse = g.filter((x) => used.has(x.id));
+    if (inUse.length) {
+      out.push(...inUse);
+      continue;
+    }
+    const oldest = [...g].sort((a, b) => Number(b.id.startsWith("chg-")) - Number(a.id.startsWith("chg-")) || a.fundedAt - b.fundedAt || (a.id < b.id ? -1 : 1));
+    out.push(oldest[0]);
+  }
+  return out.sort((a, b) => a.fundedAt - b.fundedAt);
 }
 
 /** Deposits no payment of `phases` uses. The vault page counts every payment that is not cancelled. */

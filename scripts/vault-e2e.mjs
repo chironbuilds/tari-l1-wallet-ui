@@ -437,16 +437,24 @@ async function forgedDeposits() {
   // 5: a fully valid record (another real vault output, its true mask and value) under another key, claiming the real
   // deposit's id and newer: valid on its own, so only the key check keeps it from shadowing the 5 tTARI deposit
   await evil.relay.put(`dep/${"ab".repeat(4)}`, evil.token, { id: real.id, outputJson: d2.outputJson, inputMaskHex: d2.inputMaskHex, valueMicro: "1000000", fundedAt: Date.now() + 2000 });
+  // 6: a valid copy of the real deposit under a new id of its own: same output, so it must not count twice
+  await evil.relay.put(`dep/${"ba".repeat(4)}`, evil.token, { ...real, id: "ba".repeat(4), fundedAt: real.fundedAt - 1000 });
   const book = await flow.readBook(ctx);
   const total = flow.unusedDeposits(book, () => true).reduce((a, y) => a + BigInt(y.valueMicro), 0n);
-  const shown = book.deposits.find((y) => y.id === real.id);
-  check("deposits: a record reusing a real deposit's id under another key does not replace it", shown?.inputMaskHex === real.inputMaskHex && shown?.valueMicro === "5000000");
+  const shown = book.deposits.filter((y) => y.outputJson === real.outputJson);
+  check("deposits: a record reusing a real deposit's id under another key does not replace it", shown.length === 1 && shown[0].inputMaskHex === real.inputMaskHex && shown[0].valueMicro === "5000000", JSON.stringify(shown.map((y) => y.id)));
   check("deposits: made-up, wrong-value and other-vault records are not counted; genuine ones are", total === 6_000_000n && book.deposits.length === 2 && book.deposits.some((y) => y.id === genuine.id), `${total} from ${book.deposits.map((y) => y.id).join(",")}`);
   check("deposits: a forged record cannot be resolved for a payment", (await flow.resolveDeposit(ctx, "ff".repeat(4))) === null && (await flow.resolveDeposit(ctx, "dd".repeat(4))) === null && (await flow.resolveDeposit(ctx, real.id))?.inputMaskHex === real.inputMaskHex);
   // A kit holding a forged record under the real id, merged ahead of a backup holding the real record: the real one survives.
   const forgedSameId = { ...real, inputMaskHex: "11".repeat(32), valueMicro: "999000000" };
   const merged = MV.mergeSpendable(wasm, g.setup.record, [], [forgedSameId], [real]);
   check("deposits: a forged record earlier in a merge does not push out the real record with its id", merged.length === 1 && merged[0].inputMaskHex === real.inputMaskHex && merged[0].valueMicro === "5000000", JSON.stringify(merged.map((y) => [y.id, y.valueMicro])));
+  // A payment from the real record: neither it nor the copy of the same output is still available.
+  const rcpt = new wasm.WasmWallet("esmeralda");
+  await flow.createPaymentRequest(ctx, { deposit: real, recipient: rcpt.getAddress().toBase58(), amountMicro: 1_000_000n, feeMicro: 1000n });
+  const book2 = await flow.readBook(ctx);
+  const free2 = flow.unusedDeposits(book2, (p) => p.phase !== "cancelled");
+  check("deposits: once a payment uses a deposit, a copy of it under another id is not available either", !free2.some((y) => y.outputJson === real.outputJson) && free2.length === 1, free2.map((y) => y.id).join(","));
   check("deposits: the recovery kit list holds only the real records", KIT.mergeDeposits(flow.unusedDeposits(book, () => true)).every((y) => flow.depositValid(wasm, g.setup.record, y)));
 }
 
