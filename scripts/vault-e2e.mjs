@@ -449,6 +449,132 @@ async function forgedDeposits() {
   check("deposits: the recovery kit list holds only the real records", KIT.mergeDeposits(flow.unusedDeposits(book, () => true)).every((y) => flow.depositValid(wasm, g.setup.record, y)));
 }
 
+// Any member can write a send record. One saying the network accepted a payment must not make it "published"
+// on its own: not before the transaction exists, not without this browser seeing it on chain or sending it.
+async function forgedSendReports() {
+  const g = await formGroup(2, 3);
+  const funder = new wasm.WasmWallet("esmeralda");
+  const rcp = new wasm.WasmWallet("esmeralda");
+  const [a, evil, b] = g.members;
+  const H = (json) => wasm.vaultOutputHash("esmeralda", json);
+  const realNow = Date.now;
+  const at = async (ms, f) => { Date.now = () => realNow() + ms; try { return await f(); } finally { Date.now = realNow; } };
+  const forge = (sid, extra = {}) => evil.relay.put(`sweep/${sid}/pub-${Math.random().toString(16).slice(2, 10)}`, evil.token, { accepted: true, result: "ACCEPTED", at: Date.now(), ...extra });
+  const set = () => { const s = new Set(); return { has: (x) => s.has(x), add: (x) => void s.add(x), s }; };
+
+  async function setup({ amount = 2_000_000n } = {}) {
+    const d = JSON.parse(funder.createVaultInput(g.setup.record, 5_000_000n));
+    const dep = await flow.postDeposit(a.relay, a.token, { outputJson: d.outputJson, inputMaskHex: d.inputMaskHex, valueMicro: "5000000", fundedAt: Date.now() });
+    const st = { node: "NOT_SENT", sends: 0, chain: new Set(), asked: 0, confirmed: new Map(), rounds: new Map() };
+    const ctx = (mem) => {
+      if (!st.confirmed.has(mem.slot)) {
+        st.confirmed.set(mem.slot, set());
+        const m = new Map();
+        st.rounds.set(mem.slot, { load: async (sid) => (m.has(sid) ? JSON.parse(m.get(sid)) : null), save: async (sid, r) => void m.set(sid, JSON.stringify(r)), remove: async (sid) => void m.delete(sid) });
+      }
+      return {
+        ...ctxFor(g, mem, 2, 3), spent: set(), confirmed: st.confirmed.get(mem.slot), rounds: st.rounds.get(mem.slot),
+        submit: async () => { st.sends++; return { accepted: st.node === "ACCEPTED", result: st.node }; },
+        onChain: async (h) => { st.asked++; return st.chain.has(h); },
+      };
+    };
+    const { pid } = await flow.createPaymentRequest(ctx(a), { deposit: dep, recipient: rcp.getAddress().toBase58(), amountMicro: amount, feeMicro: 1000n });
+    await flow.joinPayment(ctx(a), pid);
+    await new Promise((r) => setTimeout(r, 5));
+    await flow.joinPayment(ctx(b), pid);
+    return { dep, pid, st, ctx };
+  }
+  const round = async (p, opts) => { let v; for (const mem of [b, a]) ({ view: v } = await flow.continuePayment(p.ctx(mem), p.pid, opts)); return v; };
+
+  // 1. A report written while the payment is still being signed.
+  {
+    const p = await setup();
+    await round(p);
+    const sid = (await flow.readPayment(p.ctx(a), p.pid)).sweep.sid;
+    await forge(sid, { at: Date.now() + 1e12 });
+    const early = await flow.readSweep(p.ctx(b), sid);
+    check("sent reports: a report before the transaction exists does not mark the payment sent", early.phase !== "published" && early.published === null, early.phase);
+    p.st.node = "ACCEPTED";
+    for (let r = 0; r < 12 && p.st.sends === 0; r++) await round(p);
+    const [vb, va] = [await flow.readSweep(p.ctx(b), sid), await flow.readSweep(p.ctx(a), sid)];
+    check("sent reports: signing continues past an early report and the payment is sent automatically", p.st.sends === 1 && vb.phase === "published", `${vb.phase} sends=${p.st.sends}`);
+    check("sent reports: the member who did not send sees it as reported, not sent, until the chain shows it", va.phase === "ready" && va.published?.accepted === true, va.phase);
+  }
+
+  // 2. A report written once the transaction exists, when the network has not taken it.
+  {
+    const p = await setup();
+    p.st.node = "NETWORK_DOWN";
+    let v;
+    for (let r = 0; r < 12 && !v?.finalTx; r++) v = await round(p);
+    const sid = v.sid;
+    const s0 = p.st.sends;
+    await forge(sid, { at: Date.now() + 1e12 });
+    const seen = await flow.readSweep(p.ctx(evil), sid);
+    check("sent reports: an unconfirmed report leaves the payment ready, with the report shown", seen.phase === "ready" && seen.published?.accepted === true, seen.phase);
+    check("sent reports: a report's time in the future is read as now", seen.published.at <= Date.now() && seen.lastSendAt <= Date.now());
+    const book = await flow.readBook(p.ctx(evil));
+    check("sent reports: no change deposit appears from an unconfirmed report", !book.deposits.some((d) => d.id === `chg-${sid}`));
+    check("sent reports: the deposit is still counted as unused", flow.unusedDeposits(book, (x) => x.phase === "published").some((d) => d.id === p.dep.id));
+    await at(2 * 60_000, () => round(p));
+    check("sent reports: automatic sending waits while the report is recent", p.st.sends === s0, `${p.st.sends - s0} sends`);
+    p.st.node = "ACCEPTED";
+    await at(11 * 60_000, () => round(p));
+    const after = await flow.readSweep(p.ctx(b), sid);
+    check("sent reports: after the pause this wallet sends again by itself and then knows it was sent", p.st.sends === s0 + 1 && after.phase === "published", `${p.st.sends - s0} ${after.phase}`);
+  }
+
+  // 3. The member's own click sends at once despite a report.
+  {
+    const p = await setup();
+    p.st.node = "NETWORK_DOWN";
+    let v;
+    for (let r = 0; r < 12 && !v?.finalTx; r++) v = await round(p);
+    await forge(v.sid);
+    const s0 = p.st.sends;
+    p.st.node = "ACCEPTED";
+    const { view } = await flow.continuePayment(p.ctx(a), p.pid, { publish: true });
+    check("sent reports: the member's own click sends despite a recent report", p.st.sends === s0 + 1 && view.phase === "published", `${p.st.sends - s0} ${view.phase}`);
+  }
+
+  // 4. A genuine send by one member: the others see it as sent once an output of it is on chain, asking the node
+  //    at most every 20 seconds; the change then appears.
+  {
+    const p = await setup();
+    p.st.node = "NETWORK_DOWN";
+    let v;
+    for (let r = 0; r < 12 && !v?.finalTx; r++) v = await round(p);
+    const sid = v.sid;
+    p.st.node = "ACCEPTED";
+    await flow.continuePayment(p.ctx(a), p.pid, { publish: true });
+    const r1 = await flow.readSweep(p.ctx(evil), sid);
+    const asked1 = p.st.asked;
+    const r2 = await flow.readSweep(p.ctx(evil), sid);
+    check("sent reports: another member does not trust the sender's record before the chain shows it", r1.phase === "ready" && r2.phase === "ready");
+    check("sent reports: the chain is asked at most every 20 seconds per payment", p.st.asked === asked1, `${p.st.asked - asked1} more`);
+    for (const o of JSON.parse(v.finalTx).body.outputs) p.st.chain.add(H(JSON.stringify(o)));
+    const r3 = await at(21_000, () => flow.readSweep(p.ctx(evil), sid));
+    const r4 = await flow.readSweep(p.ctx(evil), sid);
+    check("sent reports: once an output is on chain another member sees it sent, and remembers it", r3.phase === "published" && r4.phase === "published" && p.st.confirmed.get(evil.slot).has(sid), `${r3.phase} ${r4.phase}`);
+    const book = await flow.readBook(p.ctx(evil));
+    check("sent reports: the change of a confirmed payment appears", book.deposits.some((d) => d.id === `chg-${sid}`));
+  }
+
+  // 5. A refusal after a report: the deposit is not concluded spent while the report may be a pending payment.
+  {
+    const p = await setup();
+    p.st.node = "NETWORK_DOWN";
+    let v;
+    for (let r = 0; r < 12 && !v?.finalTx; r++) v = await round(p);
+    await forge(v.sid);
+    p.st.chain.add(H(p.dep.outputJson));
+    p.st.node = "DOUBLE_SPEND";
+    const cx = p.ctx(a);
+    await flow.continuePayment(cx, p.pid, { publish: true });
+    check("sent reports: a refusal while a report is pending does not mark the deposit spent", !cx.spent.has(p.dep.id));
+  }
+}
+
 async function refusedSends() {
   const g = await formGroup(2, 3);
   const funder = new wasm.WasmWallet("esmeralda");
@@ -693,6 +819,7 @@ try {
   }
   await refusedSends();
   await forgedDeposits();
+  await forgedSendReports();
   await asyncPayment(false);
   await asyncPayment(true);
   await runSweep(2, 3, [0, 2], "2-of-3");

@@ -99,7 +99,19 @@ export function roundStore(wallet: Wallet, vid: string, slot: number) {
  * per vault. Losing it only means the next send attempt finds out again.
  */
 export function spentStore(vid: string): { has: (id: string) => boolean; add: (id: string) => void } {
-  const key = `tari-l1-wallet/vault-spent/${vid}`;
+  return idList(`tari-l1-wallet/vault-spent/${vid}`);
+}
+
+/**
+ * Payments this browser itself knows were sent: its own send was accepted, or it saw an output of the final
+ * transaction on chain. Only these count as sent here: any member can write a record saying the network accepted a
+ * payment (see VaultCtx.confirmed).
+ */
+export function sentStore(vid: string): { has: (id: string) => boolean; add: (id: string) => void } {
+  return idList(`tari-l1-wallet/vault-sent/${vid}`);
+}
+
+function idList(key: string): { has: (id: string) => boolean; add: (id: string) => void } {
   const read = (): string[] => {
     try {
       const v = JSON.parse(localStorage.getItem(key) ?? "[]");

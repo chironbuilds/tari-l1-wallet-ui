@@ -299,6 +299,12 @@ export interface VaultCtx {
    * stop counting a deposit, so a member cannot hide one from the others.
    */
   spent?: { has: (depositId: string) => boolean; add: (depositId: string) => void };
+  /**
+   * Payments this browser itself knows were sent: its own send was accepted, or it found one of the final
+   * transaction's outputs on chain. Any member can write a record saying the network accepted a payment, so
+   * with chain access (`onChain`) such a record alone does not make a payment "published".
+   */
+  confirmed?: { has: (sid: string) => boolean; add: (sid: string) => void };
   /** The sweep the signer's in-memory round state belongs to. */
   activeSid?: string;
   /**
@@ -418,6 +424,8 @@ export interface SweepView {
   proposal: string | null;
   receipt: string | null;
   finalTx: string | null;
+  /** The send record to show: an accepted one if any member reported one, else the newest refusal. An accepted
+   *  record is a member's report; `phase` is "published" only once this browser confirmed it (see VaultCtx.confirmed). */
   published: SendRecord | null;
   /** When any member last tried to send the final transaction (ms), 0 if never. */
   lastSendAt: number;
@@ -458,10 +466,52 @@ function cancelledBy(items: Record<string, unknown>, sid: string, allowed: Set<n
   return false;
 }
 
+// Payments confirmed sent in this page's lifetime, for contexts without a `confirmed` store; and when each
+// unconfirmed report was last checked against the chain, so open pages do not ask the node on every read.
+const sentHere = new Set<string>();
+const lastSentCheck = new Map<string, number>();
+// When this page first read each send record. A record's time is the earlier of this and the writer's `at`: the
+// writer can make it earlier, never later, so a time in the future cannot hold back automatic sending.
+const firstSeen = new Map<string, number>();
+function seenAt(ctx: VaultCtx, key: string): number {
+  const k = `${ctx.vid}/${key}`;
+  let t = firstSeen.get(k);
+  if (t === undefined) {
+    t = Date.now();
+    firstSeen.set(k, t);
+  }
+  return t;
+}
+const SENT_CHECK_MS = 20_000;
+/** How long an unconfirmed "accepted" report pauses automatic sending (the payment may be waiting for a block). */
+export const REPORTED_SEND_PAUSE_MS = 10 * 60_000;
+
+function knownSent(ctx: VaultCtx, sid: string): boolean {
+  return ctx.confirmed ? ctx.confirmed.has(sid) : sentHere.has(`${ctx.vid}/${sid}`);
+}
+
+function markSent(ctx: VaultCtx, sid: string): void {
+  if (ctx.confirmed) ctx.confirmed.add(sid);
+  else sentHere.add(`${ctx.vid}/${sid}`);
+}
+
+/** Whether one of the final transaction's outputs is on chain: true, false, or null if the node could not say. */
+async function finalOnChain(ctx: VaultCtx, finalTx: string): Promise<boolean | null> {
+  if (!ctx.onChain) return null;
+  try {
+    const outputs = (JSON.parse(finalTx) as { body?: { outputs?: unknown[] } }).body?.outputs;
+    if (!Array.isArray(outputs) || outputs.length === 0) return null;
+    for (const o of outputs) if (await ctx.onChain(ctx.wasm.vaultOutputHash(ctx.network, JSON.stringify(o)))) return true;
+    return false;
+  } catch {
+    return null;
+  }
+}
+
 const sameList = (a: number[], b: number[]) => a.length === b.length && a.every((x, i) => x === b[i]);
 
 export async function readSweep(ctx: VaultCtx, sid: string): Promise<SweepView | null> {
-  const items = await ctx.relay.items(`sweep/${sid}/`);
+  const { items, times } = await ctx.relay.itemsTimed(`sweep/${sid}/`);
   const meta = items[`sweep/${sid}/meta`] as SweepMeta | undefined;
   if (!meta || meta.sid !== sid) return null;
   const terms = parseTerms(meta.session);
@@ -493,7 +543,12 @@ export async function readSweep(ctx: VaultCtx, sid: string): Promise<SweepView |
     if (!key.startsWith(`sweep/${sid}/pub-`)) continue;
     const p = value as SendRecord;
     if (!p || typeof p !== "object") continue;
-    const at = Number.isFinite(p.at) ? p.at : 0;
+    // Nothing can have been sent before the final transaction existed: a record from then is noise. The order is
+    // the relay's (or board's) own, not the writer's.
+    if (!finalTx) continue;
+    const finalOrder = times[`sweep/${sid}/final`];
+    if (Number.isFinite(times[key]) && Number.isFinite(finalOrder) && times[key] < finalOrder) continue;
+    const at = Math.min(Number.isFinite(p.at) ? p.at : 0, seenAt(ctx, key));
     lastSendAt = Math.max(lastSendAt, at);
     const rec: SendRecord = {
       accepted: p.accepted === true,
@@ -504,13 +559,29 @@ export async function readSweep(ctx: VaultCtx, sid: string): Promise<SweepView |
     };
     // An accepted send wins; otherwise the newest refusal is the one to show.
     if (rec.accepted) {
-      if (!published?.accepted) published = rec;
+      // The earliest report: later ones (from anyone) do not extend the pause on automatic sending.
+      if (!published?.accepted || rec.at < published.at) published = rec;
     } else if (!published || (!published.accepted && rec.at >= published.at)) published = rec;
+  }
+
+  // A member's "accepted" record is a claim. With chain access it counts once this browser has seen one of the
+  // final transaction's outputs on chain (checked at most every SENT_CHECK_MS) or sent it itself.
+  let sent = false;
+  if (finalTx && published?.accepted) {
+    sent = !ctx.onChain || knownSent(ctx, sid);
+    const key = `${ctx.vid}/${sid}`;
+    if (!sent && Date.now() - (lastSentCheck.get(key) ?? 0) >= SENT_CHECK_MS) {
+      lastSentCheck.set(key, Date.now());
+      if ((await finalOnChain(ctx, finalTx)) === true) {
+        markSent(ctx, sid);
+        sent = true;
+      }
+    }
   }
 
   const full = (xs: (string | null)[]) => xs.every((x) => x !== null);
   let phase: Phase = "collecting";
-  if (published?.accepted) phase = "published";
+  if (sent) phase = "published";
   else if (finalTx) phase = "ready";
   else if (full(partials)) phase = "assembling";
   else if (full(gates)) phase = "signing";
@@ -521,7 +592,7 @@ export async function readSweep(ctx: VaultCtx, sid: string): Promise<SweepView |
 
   // A cancel record only counts while nothing irrevocable exists: once the fully signed transaction
   // has been assembled it could still be broadcast by anyone holding it, so it is not shown as cancelled.
-  if (cancelledBy(items, sid, cancelAuthority(ctx, requesterSlot, terms.quorum)) && !finalTx && !published?.accepted) phase = "cancelled";
+  if (cancelledBy(items, sid, cancelAuthority(ctx, requesterSlot, terms.quorum)) && !finalTx) phase = "cancelled";
 
   const myPosition = terms.quorum.indexOf(ctx.myIndex);
   const pos = myPosition >= 0 ? myPosition : null;
@@ -833,16 +904,22 @@ async function advanceLocked(ctx: VaultCtx, sid: string, opts: AdvanceOptions): 
   // A deposit that was not mined at the last attempt is sent again automatically once it is. A deposit
   // this browser itself found spent is not sent again by itself; another member's record that it is spent
   // is not taken on trust (any member can write one): this wallet sends once more and checks for itself.
+  // A member's report that the network accepted the payment, not yet confirmed here, pauses automatic sending
+  // for REPORTED_SEND_PAUSE_MS from the report, as this page first saw it (the payment may be waiting for a block); after that this wallet
+  // sends again, so a false report cannot stop a payment for good. The member's own click always sends.
   const waited = Date.now() - view.lastSendAt > 60_000;
+  const reportPending = !!view.published?.accepted && Date.now() - view.published.at < REPORTED_SEND_PAUSE_MS;
   const sendNow =
     opts.publish === true ||
-    (opts.publish === "auto" && waited && !ctx.spent?.has(dep.id) &&
-      (!view.published?.depositNotMined || (!!view.finalTx && !view.published.accepted && (await depositMined(ctx, dep)) === true)));
-  if (sendNow && view.finalTx && !view.published?.accepted) {
+    (opts.publish === "auto" && waited && !reportPending && !ctx.spent?.has(dep.id) &&
+      (!view.published?.depositNotMined || (!!view.finalTx && (await depositMined(ctx, dep)) === true)));
+  if (sendNow && view.finalTx && view.phase !== "published") {
     ctx.wasm.WasmVaultAssembler.validateFinal(ctx.setup.record!, view.finalTx, BigInt(await ctx.tipHeight()));
     const out = await ctx.submit(view.finalTx);
     const rec: SendRecord = { accepted: out.accepted, result: out.result, at: Date.now() };
     if (!out.accepted) Object.assign(rec, await whyRefused(ctx, view, dep, out.result));
+    // Accepted by this wallet's own node, or found on chain: this browser knows it was sent.
+    if (rec.accepted) markSent(ctx, sid);
     if (rec.depositSpent) ctx.spent?.add(dep.id);
     await ctx.relay.put(`sweep/${sid}/pub-${randomHex(4)}`, ctx.token, rec);
     view = (await readSweep(ctx, sid))!;
@@ -865,11 +942,12 @@ async function whyRefused(ctx: VaultCtx, view: SweepView, dep: Deposit, result: 
   const spentLike = /MINED|SPENT|DOUBLE/i.test(result);
   if (!spentLike && !/ORPHAN/i.test(result)) return {};
   try {
-    const outputs = (JSON.parse(view.finalTx) as { body?: { outputs?: unknown[] } }).body?.outputs;
-    if (!Array.isArray(outputs) || outputs.length === 0) return {};
-    for (const o of outputs) {
-      if (await ctx.onChain(ctx.wasm.vaultOutputHash(ctx.network, JSON.stringify(o)))) return { accepted: true, result: "ALREADY_MINED" };
-    }
+    const mined = await finalOnChain(ctx, view.finalTx);
+    if (mined === null) return {};
+    if (mined) return { accepted: true, result: "ALREADY_MINED" };
+    // A member reported this payment accepted: it may be waiting in the mempool, where it conflicts with this
+    // send. Do not conclude the deposit was spent by something else; the next check of the chain will tell.
+    if (view.published?.accepted) return {};
     if (spentLike) return { depositSpent: true };
     return (await ctx.onChain(ctx.wasm.vaultOutputHash(ctx.network, dep.outputJson))) ? { depositSpent: true } : { depositNotMined: true };
   } catch {

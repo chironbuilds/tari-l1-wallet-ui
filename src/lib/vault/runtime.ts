@@ -6,7 +6,7 @@
 import * as wasm from "@chironbuilder/tari-l1-wasm";
 import { importSecretKey } from "./crypto";
 import { DkgError, readThresholdSetup, resendRound2, stepDkg, stepProof, type DkgProgress } from "./dkg";
-import { loadDkgState, loadShare, removeDkgState, roundStore, saveDkgState, saveShare, spentStore } from "./shares";
+import { loadDkgState, loadShare, removeDkgState, roundStore, saveDkgState, saveShare, sentStore, spentStore } from "./shares";
 import { bindSigner, deriveAudit, postMyProof, postMyPub, readSetup, type AuditKeys, type Setup, type VaultCtx } from "./flow";
 import { bindMessage, claimMySlot, fetchVaultKey, publishVaultKey, sign, spendKeyOf } from "./membership";
 import { loadKit, updateKit } from "./kit";
@@ -242,6 +242,7 @@ export async function refreshSetup(entry: Unlocked): Promise<Setup> {
       tipHeight: async () => (await rpcTip()).height,
       onChain: (hash) => onVaultChain(vault.network, hash),
       spent: spentStore(vault.vid),
+      confirmed: sentStore(vault.vid),
       submit: async (txJson) => {
         const out = await rpcSubmit(txJson);
         return { accepted: out.accepted, result: out.result };
@@ -354,6 +355,7 @@ async function refreshThreshold(entry: Unlocked, meta: VaultMeta): Promise<Setup
       tipHeight: async () => (await rpcTip()).height,
       onChain: (hash) => onVaultChain(vault.network, hash),
       spent: spentStore(vault.vid),
+      confirmed: sentStore(vault.vid),
       submit: async (txJson) => {
         const out = await rpcSubmit(txJson);
         return { accepted: out.accepted, result: out.result };
@@ -429,6 +431,7 @@ async function refreshMoved(entry: Unlocked): Promise<Setup> {
       tipHeight: async () => (await rpcTip()).height,
       onChain: (hash) => onVaultChain(vault.network, hash),
       spent: spentStore(vault.vid),
+      confirmed: sentStore(vault.vid),
       submit: async (txJson) => {
         const out = await rpcSubmit(txJson);
         return { accepted: out.accepted, result: out.result };

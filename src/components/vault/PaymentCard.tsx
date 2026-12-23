@@ -292,11 +292,18 @@ export function PaymentCard({ ctx, vault, sid, onBack }: { ctx: VaultCtx; vault:
       {view.phase === "ready" && (
         <div className="space-y-2">
           {view.published && !view.published.accepted && <Note tone="danger">{refusalText(view.published, !!ctx.spent?.has(view.meta.depositId))}</Note>}
+          {view.published?.accepted && (
+            <Note tone="warn">
+              A member's wallet reported this payment as sent, but this wallet has not seen it on the chain yet. It checks
+              the chain while this page is open. If the payment does not show up within about ten minutes, this wallet
+              sends it again by itself; you can also send it again now (sending twice is harmless).
+            </Note>
+          )}
           <Button loading={busy || publishing} onClick={() => void act({ publish: true }, () => setPublishing(true))}>Send to the network</Button>
           <p className="text-xs text-zinc-500">Any member of the vault can send it. It is already fully signed.</p>
         </div>
       )}
-      {view.phase === "published" && <Note>Sent. The recipient will see it once it confirms on the network.</Note>}
+      {view.phase === "published" && <Note>Sent. This wallet sent it or saw it on the chain; the recipient will see it once it confirms on the network.</Note>}
 
       {recipientLink && !view.receipt && !t.receiptWaived && (
         <Card className="space-y-2 p-4">
