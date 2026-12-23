@@ -524,6 +524,8 @@ export async function readSweep(ctx: VaultCtx, sid: string): Promise<SweepView |
   if (request) {
     const expected = expectedQuorum(request.joins, ctx.m);
     if (!expected || !sameList(terms.quorum, expected) || meta.depositId !== request.terms.depositId) return null;
+    // Nor may it drop the recipient's receipt the request asked for, or take the receipt from anywhere else.
+    if (terms.receiptWaived !== (request.terms.requireReceipt !== true) || meta.receiptKey !== request.terms.receiptKey) return null;
   }
   const requesterSlot = request ? request.terms.createdBy : meta.createdBy;
   const at = (leaf: string) => slots.map((slot) => text(items[`sweep/${sid}/slot${slot}/${leaf}`]));

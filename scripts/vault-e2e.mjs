@@ -6,6 +6,7 @@ import { pathToFileURL, fileURLToPath } from "node:url";
 import path from "node:path";
 import fs from "node:fs";
 import os from "node:os";
+import { randomBytes } from "node:crypto";
 import assert from "node:assert/strict";
 import { startServer, LIMITS } from "../server/vault-relay.js";
 // All simulated members share one IP here, so lift the per-IP limits (production values are unchanged).
@@ -451,6 +452,46 @@ async function forgedDeposits() {
 
 // Any member can write a send record. One saying the network accepted a payment must not make it "published"
 // on its own: not before the transaction exists, not without this browser seeing it on chain or sending it.
+// Any member can write a payment's session item (write-once). For a payment request it must keep the request's
+// receipt terms: not drop a receipt the request asked for, and not take the receipt from another key.
+async function forgedSessions() {
+  const g = await formGroup(2, 3);
+  const funder = new wasm.WasmWallet("esmeralda");
+  const rcp = new wasm.WasmWallet("esmeralda");
+  const [a, evil, b] = g.members;
+  const ctx = (mem) => ctxFor(g, mem, 2, 3);
+  async function request(requireReceipt) {
+    const d = JSON.parse(funder.createVaultInput(g.setup.record, 5_000_000n));
+    const dep = await flow.postDeposit(a.relay, a.token, { outputJson: d.outputJson, inputMaskHex: d.inputMaskHex, valueMicro: "5000000", fundedAt: Date.now() });
+    const { pid, link } = await flow.createPaymentRequest(ctx(a), { deposit: dep, recipient: rcp.getAddress().toBase58(), amountMicro: 2_000_000n, feeMicro: 1000n, requireReceipt });
+    await flow.joinPayment(ctx(a), pid);
+    await new Promise((r) => setTimeout(r, 5));
+    await flow.joinPayment(ctx(b), pid);
+    return { dep, pid, link };
+  }
+  // The session the member writes first, before any honest wallet creates it.
+  async function forge(p, { waive, receiptKey }) {
+    const quorum = [a.myIndex, b.myIndex].sort((x, y) => x - y);
+    const asm = wasm.WasmVaultAssembler.withChange(g.setup.record, JSON.stringify(quorum), randomBytes(32).toString("hex"), p.dep.outputJson, rcp.getAddress().toBase58(), 2_000_000n, 1000n, 5_000_000n - 2_000_000n - 1000n);
+    if (waive) asm.waiveReceipt();
+    const meta = { sid: p.pid, depositId: p.dep.id, session: asm.sessionJson(), nonces: asm.exportNonces(), receiptKey, createdBy: evil.slot, createdAt: Date.now() };
+    asm.free();
+    return evil.relay.put(`sweep/${p.pid}/meta`, evil.token, meta);
+  }
+  const p1 = await request(true);
+  check("sessions: the forged session was written first", await forge(p1, { waive: true, receiptKey: p1.link.receiptKey }));
+  check("sessions: a session that drops the receipt the request asked for is refused", (await flow.readSweep(ctx(a), p1.pid)) === null && (await flow.readPayment(ctx(b), p1.pid))?.sweep == null);
+  const p2 = await request(false);
+  await forge(p2, { waive: true, receiptKey: p1.link.receiptKey });
+  check("sessions: a session that takes the receipt from another key is refused", (await flow.readSweep(ctx(a), p2.pid)) === null);
+  const p3 = await request(false);
+  await forge(p3, { waive: false, receiptKey: p3.link.receiptKey });
+  check("sessions: a session that asks for a receipt the request did not is refused too", (await flow.readSweep(ctx(a), p3.pid)) === null);
+  const p4 = await request(true);
+  await forge(p4, { waive: false, receiptKey: p4.link.receiptKey });
+  check("sessions: a session any member wrote that keeps the request's terms is accepted", (await flow.readSweep(ctx(a), p4.pid))?.terms.receiptWaived === false);
+}
+
 async function forgedSendReports() {
   const g = await formGroup(2, 3);
   const funder = new wasm.WasmWallet("esmeralda");
@@ -820,6 +861,7 @@ try {
   await refusedSends();
   await forgedDeposits();
   await forgedSendReports();
+  await forgedSessions();
   await asyncPayment(false);
   await asyncPayment(true);
   await runSweep(2, 3, [0, 2], "2-of-3");
