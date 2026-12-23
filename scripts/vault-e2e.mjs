@@ -611,8 +611,9 @@ async function forgedSendReports() {
     p.st.chain.add(H(p.dep.outputJson));
     p.st.node = "DOUBLE_SPEND";
     const cx = p.ctx(a);
-    await flow.continuePayment(cx, p.pid, { publish: true });
+    const { view: rv } = await flow.continuePayment(cx, p.pid, { publish: true });
     check("sent reports: a refusal while a report is pending does not mark the deposit spent", !cx.spent.has(p.dep.id));
+    check("sent reports: the member's refused send is still shown next to the report", rv.published?.accepted === true && rv.refused?.result === "DOUBLE_SPEND" && rv.refused.at >= rv.published.at, JSON.stringify([rv.published, rv.refused]));
   }
 }
 

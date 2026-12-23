@@ -427,6 +427,8 @@ export interface SweepView {
   /** The send record to show: an accepted one if any member reported one, else the newest refusal. An accepted
    *  record is a member's report; `phase` is "published" only once this browser confirmed it (see VaultCtx.confirmed). */
   published: SendRecord | null;
+  /** The newest refused send, if any (shown even while a member's "accepted" report is pending). */
+  refused: SendRecord | null;
   /** When any member last tried to send the final transaction (ms), 0 if never. */
   lastSendAt: number;
   /** Position of this member in the quorum, or null if it is not a signer for this sweep. */
@@ -540,6 +542,7 @@ export async function readSweep(ctx: VaultCtx, sid: string): Promise<SweepView |
   const receipt = proposal ? text(await ctx.relay.get(`r/${sid}/receipt`, receiptCrypto)) : null;
 
   let published: SweepView["published"] = null;
+  let refused: SendRecord | null = null;
   let lastSendAt = 0;
   for (const [key, value] of Object.entries(items)) {
     if (!key.startsWith(`sweep/${sid}/pub-`)) continue;
@@ -563,7 +566,10 @@ export async function readSweep(ctx: VaultCtx, sid: string): Promise<SweepView |
     if (rec.accepted) {
       // The earliest report: later ones (from anyone) do not extend the pause on automatic sending.
       if (!published?.accepted || rec.at < published.at) published = rec;
-    } else if (!published || (!published.accepted && rec.at >= published.at)) published = rec;
+    } else {
+      if (!refused || rec.at >= refused.at) refused = rec;
+      if (!published || (!published.accepted && rec.at >= published.at)) published = rec;
+    }
   }
 
   // A member's "accepted" record is a claim. With chain access it counts once this browser has seen one of the
@@ -611,6 +617,7 @@ export async function readSweep(ctx: VaultCtx, sid: string): Promise<SweepView |
     receipt,
     finalTx,
     published,
+    refused,
     lastSendAt,
     myPosition: pos,
     mine: {

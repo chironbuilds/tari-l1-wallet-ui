@@ -299,6 +299,9 @@ export function PaymentCard({ ctx, vault, sid, onBack }: { ctx: VaultCtx; vault:
               sends it again by itself; you can also send it again now (sending twice is harmless).
             </Note>
           )}
+          {view.published?.accepted && view.refused && view.refused.at >= view.published.at && (
+            <Note tone="danger">Since that report, the latest send was refused. {refusalText(view.refused, !!ctx.spent?.has(view.meta.depositId))}</Note>
+          )}
           <Button loading={busy || publishing} onClick={() => void act({ publish: true }, () => setPublishing(true))}>Send to the network</Button>
           <p className="text-xs text-zinc-500">Any member of the vault can send it. It is already fully signed.</p>
         </div>
