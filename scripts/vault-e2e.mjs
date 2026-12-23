@@ -151,6 +151,16 @@ const addressOf = (w) => { const a = w.getAddress(); const t = a.toBase58(); a.f
   // Invite links say where the vault's messages go: its board, or its place on the relay after a move.
   const vid = "ab".repeat(32), board = "component_" + "cd".repeat(32), relay = "ef".repeat(32);
   const round = (v) => LK.parseLink(LK.linkUrl("https://x", LK.inviteFor(v)));
+  {
+    // The browser loads vendor/tari-l1-wasm/tari_l1_wasm.js, not the Node build these tests use: every
+    // function and class the types declare must be exported there too, or it is undefined in the wallet.
+    const vdir = path.join(here, "../vendor/tari-l1-wasm");
+    const declared = [...fs.readFileSync(path.join(vdir, "tari_l1_wasm.d.ts"), "utf8").matchAll(/^export (?:function|class) (\w+)/gm)].map((x) => x[1]);
+    const entry = fs.readFileSync(path.join(vdir, "tari_l1_wasm.js"), "utf8");
+    const exported = new Set((/export \{([^}]*)\}/.exec(entry)?.[1] ?? "").split(",").map((x) => x.trim()).filter(Boolean));
+    const missing = declared.filter((x) => !exported.has(x));
+    check("vendored wasm: the browser entry exports everything its types declare", declared.length > 20 && missing.length === 0, missing.join(",") || `${declared.length} names`);
+  }
   check("links: a board vault's invite carries its board", round({ vid, backend: "ootle", board })?.board === board);
   check("links: a moved vault's invite carries its relay place", round({ vid, relayId: relay, movedFrom: board })?.relay === relay);
   check("links: a relay vault's invite carries neither", (() => { const l = round({ vid }); return l && !l.board && !l.relay; })());
@@ -401,6 +411,200 @@ async function asyncPayment(threshold) {
   check(`async (${label}): two tabs of one member at once still sign once`, v2?.phase === "published" && signs.get(a.slot) === 1, `${v2?.phase} ${JSON.stringify([...signs])}`);
 }
 
+// A refused send, explained from the chain: this payment already mined, the deposit spent by something
+// else, the deposit never mined, or no answer. Only this browser's own finding stops counting a deposit.
+async function refusedSends() {
+  const g = await formGroup(2, 3);
+  const funder = new wasm.WasmWallet("esmeralda");
+  const rcp = new wasm.WasmWallet("esmeralda");
+  const [a, b] = [g.members[0], g.members[2]];
+  const H = (json) => wasm.vaultOutputHash("esmeralda", json);
+  const spentOf = () => { const set = new Set(); return { has: (id) => set.has(id), add: (id) => void set.add(id), set }; };
+  const stores = new Map();
+  const storeOf = (slot) => {
+    if (!stores.has(slot)) { const m = new Map(); stores.set(slot, { load: async (sid) => (m.has(sid) ? JSON.parse(m.get(sid)) : null), save: async (sid, r) => void m.set(sid, JSON.stringify(r)), remove: async (sid) => void m.delete(sid) }); }
+    return stores.get(slot);
+  };
+  // One payment to the point of sending; `send` decides the node's answer, `onChain` the chain's.
+  async function pay({ result, onChain, spent = spentOf() }) {
+    const d = JSON.parse(funder.createVaultInput(g.setup.record, 5_000_000n));
+    const dep = await flow.postDeposit(a.relay, a.token, { outputJson: d.outputJson, inputMaskHex: d.inputMaskHex, valueMicro: "5000000", fundedAt: Date.now() });
+    const asked = [];
+    let sends = 0;
+    let pid = null;
+    // The hashes of the outputs of this payment's final transaction, read back from the board.
+    const finalOuts = async () => {
+      const fin = (await flow.readPayment(ctxFor(g, a, 2, 3), pid))?.sweep?.finalTx;
+      return new Set(fin ? JSON.parse(fin).body.outputs.map((o) => H(JSON.stringify(o))) : []);
+    };
+    const ctx = (mem) => ({
+      ...ctxFor(g, mem, 2, 3), rounds: storeOf(mem.slot), spent,
+      submit: async () => { sends++; return { accepted: result === "ACCEPTED", result }; },
+      ...(onChain === undefined ? {} : { onChain: async (h) => { asked.push(h); return onChain(h, dep, await finalOuts()); } }),
+    });
+    ({ pid } = await flow.createPaymentRequest(ctx(a), { deposit: dep, recipient: rcp.getAddress().toBase58(), amountMicro: 2_000_000n, feeMicro: 1000n }));
+    await flow.joinPayment(ctx(a), pid);
+    await new Promise((r) => setTimeout(r, 5));
+    await flow.joinPayment(ctx(b), pid);
+    let view = null;
+    // Members visit without clicking send; the first automatic send happens once the payment is signed.
+    for (let r = 0; r < 12 && !view?.published; r++) for (const mem of [b, a]) ({ view } = await flow.continuePayment(ctx(mem), pid));
+    return { dep, pid, view, asked, sends: () => sends, ctx, spent };
+  }
+
+  const already = await pay({ result: "ALREADY_MINED", onChain: () => true });
+  check("refused: a payment already in a block (sent by a member whose record was lost) counts as sent", already.view?.phase === "published" && already.view.published.result === "ALREADY_MINED", `${already.view?.phase} ${already.view?.published?.result}`);
+  const outs = already.view?.finalTx ? JSON.parse(already.view.finalTx).body.outputs.map((o) => H(JSON.stringify(o))) : [];
+  check("refused: the output looked up is one of the final transaction's own outputs", already.asked.length === 1 && outs.includes(already.asked[0]), `${already.asked.length} asked`);
+  // Only the outputs a block holding this transaction would have: with those on chain, the payment is in.
+  const exact = await pay({ result: "ALREADY_MINED", onChain: (h, dep, outs) => h === H(dep.outputJson) || outs.has(h) });
+  check("refused: the final transaction has a change output too, and either one is enough", (await (async () => { const v = exact.view; return v?.finalTx && JSON.parse(v.finalTx).body.outputs.length === 2; })()));
+  for (const i of [0, 1]) {
+    const one = await pay({ result: "ALREADY_MINED", onChain: (h, dep, outs) => h === H(dep.outputJson) || [...outs][i] === h });
+    check(`refused: output ${i + 1} of 2 alone on chain shows the payment went through`, one.view?.phase === "published", one.view?.phase);
+  }
+  const otherOuts = await pay({ result: "ALREADY_MINED", onChain: (h, dep) => h === H(dep.outputJson) || outs.includes(h) });
+  check("refused: another payment's outputs on chain do not count as this one", otherOuts.view?.published?.depositSpent === true && otherOuts.view.phase === "ready");
+  check("refused: with exactly the final transaction's outputs on chain, it counts as sent", exact.view?.phase === "published", `${exact.view?.phase} ${JSON.stringify(exact.view?.published)}`);
+
+  const spent = await pay({ result: "ALREADY_MINED", onChain: (h, dep) => h === H(dep.outputJson) });
+  check("refused: a deposit spent by something else is named, and this browser stops counting it",
+    spent.view?.published?.depositSpent === true && spent.view.phase === "ready" && spent.spent.has(spent.dep.id), JSON.stringify(spent.view?.published));
+  const book = await flow.readBook(spent.ctx(a));
+  check("refused: the spent deposit is gone from this browser's book", !book.deposits.some((x) => x.id === spent.dep.id));
+  const before = spent.sends();
+  // Two minutes later, past the wait between automatic sends.
+  const realNow = Date.now;
+  Date.now = () => realNow() + 120_000;
+  try {
+    for (let i = 0; i < 3; i++) await flow.continuePayment(spent.ctx(a), spent.pid);
+  } finally {
+    Date.now = realNow;
+  }
+  check("refused: open pages do not keep resending a payment whose deposit is spent, even after the wait", spent.sends() === before, `${spent.sends() - before} more sends`);
+
+  await flow.continuePayment(spent.ctx(a), spent.pid, { publish: true });
+  check("refused: the member's own click still sends again", spent.sends() === before + 1);
+  const otherBook = await flow.readBook({ ...spent.ctx(b), spent: spentOf() });
+  check("refused: another member's record that a deposit is spent does not hide it from a browser that has not seen it", otherBook.deposits.some((x) => x.id === spent.dep.id));
+  // Another member's (possibly forged) record that the deposit is spent does not stop this wallet's own
+  // automatic send: after the wait it sends once more and checks the chain itself, then stops.
+  const otherSpent = spentOf();
+  const bCtx = () => ({ ...spent.ctx(b), spent: otherSpent });
+  const o0 = spent.sends();
+  Date.now = () => realNow() + 240_000;
+  try {
+    await flow.continuePayment(bCtx(), spent.pid);
+    await flow.continuePayment(bCtx(), spent.pid);
+  } finally {
+    Date.now = realNow;
+  }
+  check("refused: another member's record that a deposit is spent is checked again by this wallet, once, not trusted", spent.sends() === o0 + 1 && otherSpent.has(spent.dep.id), `${spent.sends() - o0} sends`);
+
+  const doubleSpend = await pay({ result: "DOUBLE_SPEND", onChain: (h, dep) => h === H(dep.outputJson) });
+  check("refused: a double spend is read the same way", doubleSpend.view?.published?.depositSpent === true);
+
+  const notMined = await pay({ result: "ORPHAN", onChain: () => false });
+  check("refused: a deposit the chain has never seen is named as not mined, and is still counted",
+    notMined.view?.published?.depositNotMined === true && !notMined.view.published.depositSpent && !notMined.spent.has(notMined.dep.id), JSON.stringify(notMined.view?.published));
+  // Later the deposit is mined: an open page sends again by itself after the wait, not before.
+  let minedLater = false;
+  const late = await pay({ result: "ORPHAN", onChain: (h, dep) => minedLater && h === H(dep.outputJson) });
+  const l0 = late.sends();
+  const later = async () => { Date.now = () => realNow() + 120_000; try { await flow.continuePayment(late.ctx(a), late.pid); } finally { Date.now = realNow; } };
+  await later();
+  const l1 = late.sends();
+  minedLater = true;
+  await flow.continuePayment(late.ctx(a), late.pid);
+  const l2 = late.sends();
+  await later();
+  check("refused: a deposit not mined is not resent until it is mined, then is resent automatically after the wait",
+    late.view?.published?.depositNotMined === true && l1 === l0 && l2 === l0 && late.sends() === l0 + 1, `${l1 - l0} ${l2 - l0} ${late.sends() - l0}`);
+  const orphanSpent = await pay({ result: "ORPHAN", onChain: (h, dep) => h === H(dep.outputJson) });
+  check("refused: an unknown input whose deposit is mined means it was spent", orphanSpent.view?.published?.depositSpent === true);
+  const noAnswer = await pay({ result: "ALREADY_MINED", onChain: () => { throw new Error("node down"); } });
+  check("refused: when the node cannot answer, nothing is concluded",
+    noAnswer.view?.published && !noAnswer.view.published.accepted && !noAnswer.view.published.depositSpent && !noAnswer.view.published.depositNotMined && !noAnswer.spent.has(noAnswer.dep.id), JSON.stringify(noAnswer.view?.published));
+  const noAnswerOrphan = await pay({ result: "ORPHAN", onChain: () => { throw new Error("node down"); } });
+  const nao = noAnswerOrphan.view?.published;
+  check("refused: an unknown input with the node down concludes nothing either", nao && !nao.accepted && !nao.depositSpent && !nao.depositNotMined && nao.result === "ORPHAN", JSON.stringify(nao));
+  let calls = 0;
+  const halfway = await pay({ result: "ORPHAN", onChain: () => { if (++calls > 2) throw new Error("node went down"); return false; } });
+  const hw = halfway.view?.published;
+  check("refused: the node failing partway through concludes nothing", hw && !hw.accepted && !hw.depositSpent && !hw.depositNotMined, `${JSON.stringify(hw)} after ${calls} calls`);
+  const noCheck = await pay({ result: "ALREADY_MINED" });
+  check("refused: without a chain check the refusal is shown as it came", noCheck.view?.published?.result === "ALREADY_MINED" && !noCheck.view.published.accepted && !noCheck.view.published.depositSpent);
+  const n0 = noCheck.sends();
+  await flow.continuePayment(noCheck.ctx(a), noCheck.pid);
+  const n1 = noCheck.sends();
+  Date.now = () => realNow() + 120_000;
+  try {
+    await flow.continuePayment(noCheck.ctx(a), noCheck.pid);
+  } finally {
+    Date.now = realNow;
+  }
+  check("refused: an ordinary refusal is not resent within a minute, and is resent automatically after it", n1 === n0 && noCheck.sends() === n0 + 1, `${n1 - n0}, ${noCheck.sends() - n0}`);
+  const fee = await pay({ result: "FEE_TOO_LOW", onChain: () => true });
+  check("refused: other refusals do not look at the chain", fee.asked.length === 0 && fee.view?.published?.result === "FEE_TOO_LOW" && !fee.view.published.accepted);
+
+  // Saved rounds of payments that another member finished or cancelled are cleared from this device;
+  // a payment still in progress keeps its round.
+  {
+    const fresh = await pay({ result: "ACCEPTED", onChain: () => true });
+    const store = storeOf(b.slot);
+    const sidDone = (await flow.readPayment(fresh.ctx(b), fresh.pid))?.sweep?.sid;
+    const sidRefused = (await flow.readPayment(fresh.ctx(b), fee.pid))?.sweep?.sid;
+    await store.save(sidDone, { round: "{}" });
+    await store.save(sidRefused, { round: "{}" });
+    await store.save("ffffffffffffffff", { round: "{}" });
+    const book2 = await flow.readBook(fresh.ctx(b));
+    const cleared = await flow.forgetFinishedRounds(fresh.ctx(b), book2.payments);
+    check("rounds: a sent payment's saved round is cleared, one still open is kept",
+      cleared >= 1 && (await store.load(sidDone)) === null && (await store.load(sidRefused)) !== null && (await store.load("ffffffffffffffff")) !== null, `cleared ${cleared}`);
+    // A payment cancelled by the requester (member a) after b committed: b's saved round holds that
+    // round's one-time secrets until it is cleared.
+    const d3 = JSON.parse(funder.createVaultInput(g.setup.record, 5_000_000n));
+    const dep3 = await flow.postDeposit(a.relay, a.token, { outputJson: d3.outputJson, inputMaskHex: d3.inputMaskHex, valueMicro: "5000000", fundedAt: Date.now() });
+    const cx = (mem) => ({ ...ctxFor(g, mem, 2, 3), rounds: storeOf(mem.slot) });
+    const { pid: pid3 } = await flow.createPaymentRequest(cx(a), { deposit: dep3, recipient: rcp.getAddress().toBase58(), amountMicro: 1_000_000n, feeMicro: 1000n });
+    await flow.joinPayment(cx(a), pid3);
+    await new Promise((r) => setTimeout(r, 5));
+    await flow.joinPayment(cx(b), pid3);
+    await flow.continuePayment(cx(b), pid3);
+    const sid3 = (await flow.readPayment(cx(b), pid3))?.sweep?.sid;
+    const savedMid = sid3 ? await store.load(sid3) : null;
+    await flow.cancelSweep(cx(a), sid3);
+    const book3 = await flow.readBook(cx(b));
+    const p3 = book3.payments.find((x) => x.id === pid3);
+    check("rounds: a payment cancelled after this member committed has its saved round cleared", !!savedMid && p3?.phase === "cancelled" && (await flow.forgetFinishedRounds(cx(b), book3.payments)) >= 1 && (await store.load(sid3)) === null, `${!!savedMid} ${p3?.phase}`);
+    await store.remove(sidRefused);
+    await store.remove("ffffffffffffffff");
+  }
+
+  // Records on the board: an accepted send wins, else the newest refusal; junk is ignored.
+  const sid = (await flow.readPayment(fee.ctx(a), fee.pid))?.sweep?.sid;
+  await a.relay.put(`sweep/${sid}/pub-00000001`, a.token, { accepted: false, result: "OLD", at: 1 });
+  await a.relay.put(`sweep/${sid}/pub-00000002`, a.token, { accepted: false, result: "NEWEST", at: Date.now() + 60_000 });
+  await a.relay.put(`sweep/${sid}/pub-00000003`, a.token, "junk");
+  await a.relay.put(`sweep/${sid}/pub-00000004`, a.token, { accepted: "yes", result: { x: 1 }, at: "soon" });
+  let v = await flow.readSweep(fee.ctx(a), sid);
+  check("refused: the newest refusal is the one shown, and malformed records are ignored", v?.published?.result === "NEWEST" && !v.published.accepted && v.phase === "ready", JSON.stringify(v?.published));
+  await a.relay.put(`sweep/${sid}/pub-00000005`, a.token, { accepted: true, result: "ACCEPTED", at: 5 });
+  v = await flow.readSweep(fee.ctx(a), sid);
+  check("refused: an accepted send wins over any refusal", v?.phase === "published" && v.published.result === "ACCEPTED");
+
+  // The pre-payment check.
+  const dd = JSON.parse(funder.createVaultInput(g.setup.record, 1_000_000n));
+  const probe = { id: "x", outputJson: dd.outputJson };
+  const base = ctxFor(g, a, 2, 3);
+  check("deposit check: mined, not mined, and no answer are told apart",
+    (await flow.depositMined({ ...base, onChain: async (h) => h === H(dd.outputJson) }, probe)) === true &&
+    (await flow.depositMined({ ...base, onChain: async () => false }, probe)) === false &&
+    (await flow.depositMined({ ...base, onChain: async () => { throw new Error("x"); } }, probe)) === null &&
+    (await flow.depositMined(base, probe)) === null);
+  check("deposit check: a malformed deposit is no answer, not an error", (await flow.depositMined({ ...base, onChain: async () => true }, { id: "y", outputJson: "{" })) === null);
+}
+
 async function boardPayment(board) {
   const t0 = Date.now();
   const lap = (what) => board.live && console.log(`    ${what}: ${((Date.now() - t0) / 1000).toFixed(0)} s, ${board.writes} writes`);
@@ -443,10 +647,15 @@ async function boardPayment(board) {
 }
 
 try {
+  if (process.env.ONLY === "refused") {
+    await refusedSends();
+    throw "live-done";
+  }
   if (process.env.LIVE_BOARD) {
     await boardPayment(await liveBoard(process.env.LIVE_BOARD));
     throw "live-done";
   }
+  await refusedSends();
   await asyncPayment(false);
   await asyncPayment(true);
   await runSweep(2, 3, [0, 2], "2-of-3");

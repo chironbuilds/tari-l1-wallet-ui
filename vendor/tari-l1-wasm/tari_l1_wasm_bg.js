@@ -3362,6 +3362,37 @@ export function vaultAuditProbe(audit_secret_hex, commitment_hex, encrypted_data
 }
 
 /**
+ * The output hash the chain knows a vault output by: what a base node returns as  and
+ * takes in , and what a sweep spends as its input hash. Lets a member check that a
+ * deposit is mined before a payment starts.
+ * @param {string} network
+ * @param {string} output_json
+ * @returns {string}
+ */
+export function vaultOutputHash(network, output_json) {
+    let deferred4_0;
+    let deferred4_1;
+    try {
+        const ptr0 = passStringToWasm0(network, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ptr1 = passStringToWasm0(output_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len1 = WASM_VECTOR_LEN;
+        const ret = wasm.vaultOutputHash(ptr0, len0, ptr1, len1);
+        var ptr3 = ret[0];
+        var len3 = ret[1];
+        if (ret[3]) {
+            ptr3 = 0; len3 = 0;
+            throw takeFromExternrefTable0(ret[2]);
+        }
+        deferred4_0 = ptr3;
+        deferred4_1 = len3;
+        return getStringFromWasm0(ptr3, len3);
+    } finally {
+        wasm.__wbindgen_free(deferred4_0, deferred4_1, 1);
+    }
+}
+
+/**
  * The consensus bytes (hex) of a policy's vault script, so a chain scan can tell a vault output
  * from any other output by comparing the script of the full output it fetched.
  * @param {string} policy_record

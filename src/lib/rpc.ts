@@ -647,6 +647,34 @@ export async function rpcSubmit(transactionJson: string): Promise<SubmitOutcome>
 }
 
 /**
+ * Whether the chain has an output with this hash: `true` once it is mined, and it stays `true` after
+ * the output is spent (the node keeps spent outputs). `false` if the node has never seen it in a block.
+ * Throws if the node could not answer, so a caller never reads a network error as "not mined".
+ */
+export async function rpcOutputOnChain(hashHex: string, signal?: AbortSignal): Promise<boolean> {
+  if (!/^[0-9a-f]{64}$/.test(hashHex)) throw new Error("invalid output hash");
+  const base = requireBase();
+  const r = await fetch(`${base}/fetch_utxo?${new URLSearchParams({ utxo: hashHex })}`, { signal });
+  if (r.status === 404) {
+    // Only the node's own answer means "not mined". A node or proxy without this route also answers
+    // 404, and reading that as "not mined" would block payments from deposits that are fine.
+    const body = await r.text();
+    let error: unknown = null;
+    try {
+      error = (JSON.parse(body) as { error?: unknown }).error;
+    } catch {
+      /* not the node's JSON */
+    }
+    if (typeof error === "string" && /output not found/i.test(error)) return false;
+    throw new Error("rpc /fetch_utxo 404 without the node's answer");
+  }
+  if (!r.ok) throw new Error(`rpc /fetch_utxo ${r.status}`);
+  const found = (await r.json().catch(() => null)) as { commitment?: unknown } | null;
+  if (!found || typeof found.commitment !== "string") throw new Error("rpc /fetch_utxo answered without an output");
+  return true;
+}
+
+/**
  * The proof an Ootle burn claim needs (Ootle 0.42+, tari-ootle#2709): the burn output and its
  * inclusion in its block's `block_output_mr`, as the node's `BurnOutputProof`. Null while the burn
  * is not yet in a block (the node answers 404 until it is). Looked up by the burn's commitment.

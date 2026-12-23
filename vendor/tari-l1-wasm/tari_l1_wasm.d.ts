@@ -818,6 +818,13 @@ export function vaultAuditOpen(policy_record: string, audit_secret_hex: string, 
 export function vaultAuditProbe(audit_secret_hex: string, commitment_hex: string, encrypted_data_hex: string, sender_offset_hex: string): string;
 
 /**
+ * The output hash the chain knows a vault output by: what a base node returns as  and
+ * takes in , and what a sweep spends as its input hash. Lets a member check that a
+ * deposit is mined before a payment starts.
+ */
+export function vaultOutputHash(network: string, output_json: string): string;
+
+/**
  * The consensus bytes (hex) of a policy's vault script, so a chain scan can tell a vault output
  * from any other output by comparing the script of the full output it fetched.
  */

@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { ArrowLeft, CheckCircle2, Coins, Hourglass, Send, ShieldCheck } from "lucide-react";
 import { useStore, isSpendable } from "../../store";
 import { Badge, Button, Card, CopyButton, Field, TextInput } from "../ui";
@@ -6,7 +6,7 @@ import { useToast } from "../toast";
 import { formatMicro, tariToMicro, truncMiddle } from "../../lib/format";
 import { FEATURES_AND_SCRIPTS_BYTES, broadcastBaseUrl, parseAddress, submitViaMiddleware } from "../../lib/tari";
 import {
-  continuePayment, createPaymentRequest, joinPayment, postDeposit, readBook, unusedDeposits,
+  continuePayment, createPaymentRequest, depositMined, forgetFinishedRounds, joinPayment, postDeposit, readBook, unusedDeposits,
   type Deposit, type PaymentSummary, type RecipientLink, type Setup,
 } from "../../lib/vault/flow";
 import { keepKitDeposits, refreshSetup, wasm, type Unlocked } from "../../lib/vault/runtime";
@@ -188,6 +188,7 @@ function Ready({ entry, onBack, openSid }: { entry: Unlocked; onBack: () => void
       // Kept in this browser's recovery kit: what a move off the board carries if the board is gone by then.
       void keepKitDeposits(entry, unusedDeposits(book, (p) => p.phase === "published"));
       const list = book.payments;
+      void forgetFinishedRounds(ctx, list);
       // Carry on with every payment this member already approved (signing progress is saved between
       // visits, so approvers do not need to be online together). Never joins or approves anything new.
       for (const p of list) {
@@ -457,6 +458,28 @@ function NewPayment({ entry, deposits, onCancel, onCreated }: { entry: Unlocked;
   const [feeText, setFeeText] = useState(() => formatMicro(vaultFee(1, 2, ctx.n, ctx.m)));
   const [busy, setBusy] = useState(false);
   const dep = deposits.find((d) => d.id === depId);
+  // Whether the chosen deposit is in a block yet: a payment from one that is not would be signed by
+  // every approver and then refused. null while checking or when the node cannot say.
+  const [mined, setMined] = useState<{ id: string; ok: boolean | null } | null>(null);
+  // Keyed by id: the deposit list is re-read every few seconds and must not restart the check.
+  const depOutput = dep?.outputJson;
+  useEffect(() => {
+    if (!depId || !depOutput) return;
+    let live = true;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const check = async () => {
+      const ok = await depositMined(ctx, { id: depId, outputJson: depOutput } as Deposit);
+      if (!live) return;
+      setMined({ id: depId, ok });
+      if (ok !== true) timer = setTimeout(() => void check(), 20_000); // until it is mined
+    };
+    void check();
+    return () => {
+      live = false;
+      if (timer) clearTimeout(timer);
+    };
+  }, [ctx, depId, depOutput]);
+  const minedNow = mined && mined.id === depId ? mined.ok : undefined;
   const fee = tariToMicro(feeText);
   const amount = tariToMicro(amountText);
   const depValue = dep ? BigInt(dep.valueMicro) : 0n;
@@ -466,7 +489,7 @@ function NewPayment({ entry, deposits, onCancel, onCreated }: { entry: Unlocked;
   const addressOk = !!parsed && !parsed.isSingle && parsed.network === entry.vault.network;
   const feeOk = fee !== null && fee > 0n && fee <= 1_000_000n;
   const amountOk = amount !== null && amount > 0n && fee !== null && change !== null && change >= 0n && fee <= amount;
-  const ok = !!dep && addressOk && feeOk && amountOk;
+  const ok = !!dep && addressOk && feeOk && amountOk && minedNow !== false && minedNow !== undefined;
 
   async function create() {
     if (!dep || fee === null || amount === null) return;
@@ -489,6 +512,9 @@ function NewPayment({ entry, deposits, onCancel, onCreated }: { entry: Unlocked;
           {deposits.map((d) => <option key={d.id} value={d.id}>{formatMicro(BigInt(d.valueMicro))} tXTM{d.note === "change" ? " · change" : ""} · {new Date(d.fundedAt).toLocaleString()}</option>)}
         </select>
       </Field>
+      {minedNow === undefined && dep && <p className="text-xs text-zinc-500">Checking that this deposit is on chain…</p>}
+      {minedNow === false && <Note tone="danger">This deposit is not in a block yet. A payment from it would be refused. If it was added in the last few minutes, wait until it is mined (about 2 minutes on Esmeralda). If it is older, its funding transaction did not go through.</Note>}
+      {minedNow === null && <Note tone="warn">Could not check with the network that this deposit is on chain. You can still create the payment.</Note>}
       <Field label="Pay to (address)" hint={recipient && !addressOk ? "Use a full wallet address on the same network as the vault." : undefined}>
         <TextInput mono value={recipient} onChange={(e) => setRecipient(e.target.value)} placeholder="Paste the recipient's address" error={!!recipient && !addressOk} />
       </Field>

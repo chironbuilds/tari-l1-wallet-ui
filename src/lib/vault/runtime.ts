@@ -6,7 +6,7 @@
 import * as wasm from "@chironbuilder/tari-l1-wasm";
 import { importSecretKey } from "./crypto";
 import { DkgError, readThresholdSetup, resendRound2, stepDkg, stepProof, type DkgProgress } from "./dkg";
-import { loadDkgState, loadShare, removeDkgState, roundStore, saveDkgState, saveShare } from "./shares";
+import { loadDkgState, loadShare, removeDkgState, roundStore, saveDkgState, saveShare, spentStore } from "./shares";
 import { bindSigner, deriveAudit, postMyProof, postMyPub, readSetup, type AuditKeys, type Setup, type VaultCtx } from "./flow";
 import { bindMessage, claimMySlot, fetchVaultKey, publishVaultKey, sign, spendKeyOf } from "./membership";
 import { loadKit, updateKit } from "./kit";
@@ -18,7 +18,7 @@ import { definitionHash } from "./definition";
 import { L1_NETWORK_BYTE, VAULT_BOARD_TEMPLATE, ootleBoardChain, readBoard } from "./ootleChain";
 import { indexerUrlFor, toOotleNetwork, type NetworkName, type OotleAccount } from "@chironbuilder/ootle-sdk";
 import { saveVault, type StoredVault } from "./storage";
-import { rpcSubmit, rpcTip } from "../rpc";
+import { getRpcNetwork, rpcOutputOnChain, rpcSubmit, rpcTip } from "../rpc";
 
 const RELAY_KEY = "tari-l1-wallet/vault-relay";
 
@@ -240,6 +240,8 @@ export async function refreshSetup(entry: Unlocked): Promise<Setup> {
       audit: entry.audit ?? undefined,
       rounds: roundStore(entry.wallet, vault.vid, vault.slot),
       tipHeight: async () => (await rpcTip()).height,
+      onChain: (hash) => onVaultChain(vault.network, hash),
+      spent: spentStore(vault.vid),
       submit: async (txJson) => {
         const out = await rpcSubmit(txJson);
         return { accepted: out.accepted, result: out.result };
@@ -350,6 +352,8 @@ async function refreshThreshold(entry: Unlocked, meta: VaultMeta): Promise<Setup
       token: entry.token, signer: entry.signer, setup, myIndex, audit: entry.audit ?? undefined,
       rounds: roundStore(entry.wallet, vault.vid, vault.slot),
       tipHeight: async () => (await rpcTip()).height,
+      onChain: (hash) => onVaultChain(vault.network, hash),
+      spent: spentStore(vault.vid),
       submit: async (txJson) => {
         const out = await rpcSubmit(txJson);
         return { accepted: out.accepted, result: out.result };
@@ -377,6 +381,12 @@ async function keepKit(entry: Unlocked, meta: VaultMeta, setup: Setup): Promise<
 }
 
 /** Records the vault's unspent deposits in the recovery kit (called while the vault is open). */
+/** The chain lookup for a vault, refused when the wallet's node is on another network than the vault. */
+function onVaultChain(network: string, hash: string): Promise<boolean> {
+  if (getRpcNetwork() !== network) return Promise.reject(new Error(`the wallet's node is not on ${network}`));
+  return rpcOutputOnChain(hash);
+}
+
 export async function keepKitDeposits(entry: Unlocked, deposits: import("./flow").Deposit[]): Promise<void> {
   if (!entry.sealingKey || !entry.ctx) return;
   try {
@@ -417,6 +427,8 @@ async function refreshMoved(entry: Unlocked): Promise<Setup> {
       token: entry.token, signer: entry.signer, setup, myIndex, audit: entry.audit ?? undefined,
       rounds: roundStore(entry.wallet, vault.vid, vault.slot),
       tipHeight: async () => (await rpcTip()).height,
+      onChain: (hash) => onVaultChain(vault.network, hash),
+      spent: spentStore(vault.vid),
       submit: async (txJson) => {
         const out = await rpcSubmit(txJson);
         return { accepted: out.accepted, result: out.result };

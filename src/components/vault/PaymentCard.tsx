@@ -291,7 +291,7 @@ export function PaymentCard({ ctx, vault, sid, onBack }: { ctx: VaultCtx; vault:
 
       {view.phase === "ready" && (
         <div className="space-y-2">
-          {view.published && !view.published.accepted && <Note tone="danger">{/ORPHAN/i.test(view.published.result) ? "The network cannot see the vault's deposit yet. The deposit has to be mined into a block first (about 2 minutes on Esmeralda), then try again." : `The network did not accept it: ${view.published.result}. You can try again.`}</Note>}
+          {view.published && !view.published.accepted && <Note tone="danger">{refusalText(view.published, !!ctx.spent?.has(view.meta.depositId))}</Note>}
           <Button loading={busy || publishing} onClick={() => void act({ publish: true }, () => setPublishing(true))}>Send to the network</Button>
           <p className="text-xs text-zinc-500">Any member of the vault can send it. It is already fully signed.</p>
         </div>
@@ -356,4 +356,24 @@ function recipientLinkFor(sid: string): string | null {
   } catch {
     return null;
   }
+}
+
+/**
+ * What a refused send means, in words. The flags come from the sending wallet's look at the chain;
+ * `checkedHere` says this wallet found the deposit spent itself (anyone's record could say so).
+ */
+function refusalText(p: { result: string; depositSpent?: boolean; depositNotMined?: boolean }, checkedHere: boolean): string {
+  if (p.depositSpent && checkedHere) {
+    return "This payment cannot go through: the deposit it pays from was already spent by another transaction. Nothing was sent. Cancel this payment. This wallet no longer counts that deposit in the vault.";
+  }
+  if (p.depositSpent) {
+    return "Another member's wallet reports that the deposit this payment uses was already spent by another transaction, so nothing was sent. This wallet has not checked it yet: send it again to check from here.";
+  }
+  if (p.depositNotMined) {
+    return "The network has never seen this deposit in a block. If it was added in the last few minutes, wait until it is mined (about 2 minutes on Esmeralda) and send again. If it is older, its funding transaction did not go through.";
+  }
+  if (/ORPHAN/i.test(p.result)) {
+    return "The network cannot see the vault's deposit. If it was added in the last few minutes, wait until it is mined (about 2 minutes on Esmeralda) and send again.";
+  }
+  return `The network did not accept it: ${p.result}. You can try again.`;
 }

@@ -263,6 +263,18 @@ export interface VaultCtx {
   audit?: AuditKeys;
   tipHeight: () => Promise<number>;
   submit: (txJson: string) => Promise<{ accepted: boolean; result: string }>;
+  /**
+   * Whether the chain has an output with this hash (mined, spent or not). Throws if the node cannot
+   * say. Used to tell a deposit that is not mined yet from one already spent, and a payment that is
+   * already in a block from one the network refused.
+   */
+  onChain?: (outputHashHex: string) => Promise<boolean>;
+  /**
+   * Deposits this browser itself found spent by something else (its own send was refused and the
+   * chain shows the payment's output is not there). Another member's record of it is not enough to
+   * stop counting a deposit, so a member cannot hide one from the others.
+   */
+  spent?: { has: (depositId: string) => boolean; add: (depositId: string) => void };
   /** The sweep the signer's in-memory round state belongs to. */
   activeSid?: string;
   /**
@@ -355,6 +367,20 @@ export type Phase =
   | "published"
   | "cancelled";
 
+/**
+ * One attempt to send a payment's final transaction, as a member's wallet recorded it.
+ * `depositSpent`: the network refused it because the deposit is already spent, and the payment's own
+ * output is not on chain, so something else spent it (an older copy of the vault's records, such as a
+ * stale backup, can offer a deposit that is gone). `depositNotMined`: the chain has never seen the deposit.
+ */
+export interface SendRecord {
+  accepted: boolean;
+  result: string;
+  at: number;
+  depositSpent?: boolean;
+  depositNotMined?: boolean;
+}
+
 export interface SweepView {
   sid: string;
   meta: SweepMeta;
@@ -368,7 +394,7 @@ export interface SweepView {
   proposal: string | null;
   receipt: string | null;
   finalTx: string | null;
-  published: { accepted: boolean; result: string; at: number } | null;
+  published: SendRecord | null;
   /** When any member last tried to send the final transaction (ms), 0 if never. */
   lastSendAt: number;
   /** Position of this member in the quorum, or null if it is not a signer for this sweep. */
@@ -441,10 +467,21 @@ export async function readSweep(ctx: VaultCtx, sid: string): Promise<SweepView |
   let lastSendAt = 0;
   for (const [key, value] of Object.entries(items)) {
     if (!key.startsWith(`sweep/${sid}/pub-`)) continue;
-    const p = value as { accepted: boolean; result: string; at: number };
-    if (Number.isFinite(p?.at)) lastSendAt = Math.max(lastSendAt, p.at);
-    if (p?.accepted) published = p;
-    else if (!published) published = { ...p, accepted: false };
+    const p = value as SendRecord;
+    if (!p || typeof p !== "object") continue;
+    const at = Number.isFinite(p.at) ? p.at : 0;
+    lastSendAt = Math.max(lastSendAt, at);
+    const rec: SendRecord = {
+      accepted: p.accepted === true,
+      result: typeof p.result === "string" ? p.result.slice(0, 200) : "",
+      at,
+      ...(p.depositSpent === true ? { depositSpent: true } : {}),
+      ...(p.depositNotMined === true ? { depositNotMined: true } : {}),
+    };
+    // An accepted send wins; otherwise the newest refusal is the one to show.
+    if (rec.accepted) {
+      if (!published?.accepted) published = rec;
+    } else if (!published || (!published.accepted && rec.at >= published.at)) published = rec;
   }
 
   const full = (xs: (string | null)[]) => xs.every((x) => x !== null);
@@ -766,14 +803,61 @@ async function advanceLocked(ctx: VaultCtx, sid: string, opts: AdvanceOptions): 
   // 8. Broadcast. The wasm re-validates the transaction against the policy before it leaves. An automatic
   // send waits a minute after any member's earlier attempt, so open pages do not keep resending a
   // transaction the network refused; the member's own click sends at once.
-  const sendNow = opts.publish === true || (opts.publish === "auto" && Date.now() - view.lastSendAt > 60_000);
+  // A deposit that was not mined at the last attempt is sent again automatically once it is. A deposit
+  // this browser itself found spent is not sent again by itself; another member's record that it is spent
+  // is not taken on trust (any member can write one): this wallet sends once more and checks for itself.
+  const waited = Date.now() - view.lastSendAt > 60_000;
+  const sendNow =
+    opts.publish === true ||
+    (opts.publish === "auto" && waited && !ctx.spent?.has(dep.id) &&
+      (!view.published?.depositNotMined || (!!view.finalTx && !view.published.accepted && (await depositMined(ctx, dep)) === true)));
   if (sendNow && view.finalTx && !view.published?.accepted) {
     ctx.wasm.WasmVaultAssembler.validateFinal(ctx.setup.record!, view.finalTx, BigInt(await ctx.tipHeight()));
     const out = await ctx.submit(view.finalTx);
-    await ctx.relay.put(`sweep/${sid}/pub-${randomHex(4)}`, ctx.token, { accepted: out.accepted, result: out.result, at: Date.now() });
+    const rec: SendRecord = { accepted: out.accepted, result: out.result, at: Date.now() };
+    if (!out.accepted) Object.assign(rec, await whyRefused(ctx, view, dep, out.result));
+    if (rec.depositSpent) ctx.spent?.add(dep.id);
+    await ctx.relay.put(`sweep/${sid}/pub-${randomHex(4)}`, ctx.token, rec);
     view = (await readSweep(ctx, sid))!;
   }
   return view;
+}
+
+/**
+ * Reads the chain to explain a refused send. The node calls a spent input ALREADY_MINED (or a double
+ * spend) and an unknown one ORPHAN, and both also happen when this very payment is already in a block
+ * (another member sent it and their record did not reach the board). The final transaction's outputs
+ * are new and unique to it (fresh masks), so if one of them is on chain the payment went through. They
+ * are read from the final transaction itself: the proposal's copy of an output lacks its finished
+ * metadata signature, which is part of the hash a block records. Otherwise a spent deposit was spent by
+ * something else, and an ORPHAN deposit is either not mined yet or spent.
+ * Any doubt (no node, a node error, an unreadable transaction) leaves the refusal as it was.
+ */
+async function whyRefused(ctx: VaultCtx, view: SweepView, dep: Deposit, result: string): Promise<Partial<SendRecord>> {
+  if (!ctx.onChain || !view.finalTx) return {};
+  const spentLike = /MINED|SPENT|DOUBLE/i.test(result);
+  if (!spentLike && !/ORPHAN/i.test(result)) return {};
+  try {
+    const outputs = (JSON.parse(view.finalTx) as { body?: { outputs?: unknown[] } }).body?.outputs;
+    if (!Array.isArray(outputs) || outputs.length === 0) return {};
+    for (const o of outputs) {
+      if (await ctx.onChain(ctx.wasm.vaultOutputHash(ctx.network, JSON.stringify(o)))) return { accepted: true, result: "ALREADY_MINED" };
+    }
+    if (spentLike) return { depositSpent: true };
+    return (await ctx.onChain(ctx.wasm.vaultOutputHash(ctx.network, dep.outputJson))) ? { depositSpent: true } : { depositNotMined: true };
+  } catch {
+    return {};
+  }
+}
+
+/** Whether a deposit is in a block: true, false, or null when the node could not say. */
+export async function depositMined(ctx: VaultCtx, dep: Deposit): Promise<boolean | null> {
+  if (!ctx.onChain) return null;
+  try {
+    return await ctx.onChain(ctx.wasm.vaultOutputHash(ctx.network, dep.outputJson));
+  } catch {
+    return null;
+  }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -963,6 +1047,28 @@ export async function continuePayment(
   return { summary: current, view };
 }
 
+/**
+ * Deletes this member's saved signing rounds for payments that are finished: sent, or cancelled. A
+ * member's own steps delete them as they go, but a payment another member sends or cancels while this
+ * one is away is never stepped again here, and a round saved before its reveal still holds that
+ * round's one-time secrets. They are never used again; this keeps them from staying on the device.
+ * Returns how many finished payments it cleared.
+ */
+export async function forgetFinishedRounds(ctx: VaultCtx, payments: PaymentSummary[]): Promise<number> {
+  if (!ctx.rounds) return 0;
+  let n = 0;
+  for (const p of payments) {
+    if (!p.sweep || (p.phase !== "published" && p.phase !== "cancelled")) continue;
+    try {
+      await ctx.rounds.remove(p.sweep.sid); // also a record that no longer opens
+      n++;
+    } catch {
+      /* retried on the next visit */
+    }
+  }
+  return n;
+}
+
 export interface PaymentSummary {
   id: string;
   depositId: string;
@@ -1107,7 +1213,7 @@ export async function readBook(ctx: VaultCtx): Promise<{ deposits: Deposit[]; pa
   payments.sort((a, b) => b.createdAt - a.createdAt);
   const changes = payments.map((p) => (p.sweep ? changeDepositOf(ctx, p.sweep) : null)).filter((x): x is Deposit => !!x);
   const byId = new Map<string, Deposit>();
-  for (const x of [...d, ...changes]) byId.set(x.id, x);
+  for (const x of [...d, ...changes]) if (!ctx.spent?.has(x.id)) byId.set(x.id, x);
   return { deposits: [...byId.values()], payments };
 }
 

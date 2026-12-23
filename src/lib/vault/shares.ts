@@ -93,3 +93,26 @@ export function roundStore(wallet: Wallet, vid: string, slot: number) {
     },
   };
 }
+
+/**
+ * Deposits this browser found already spent (see VaultCtx.spent). Not secret: a list of deposit ids,
+ * per vault. Losing it only means the next send attempt finds out again.
+ */
+export function spentStore(vid: string): { has: (id: string) => boolean; add: (id: string) => void } {
+  const key = `tari-l1-wallet/vault-spent/${vid}`;
+  const read = (): string[] => {
+    try {
+      const v = JSON.parse(localStorage.getItem(key) ?? "[]");
+      return Array.isArray(v) ? v.filter((x): x is string => typeof x === "string") : [];
+    } catch {
+      return [];
+    }
+  };
+  return {
+    has: (id) => read().includes(id),
+    add: (id) => {
+      const list = read();
+      if (!list.includes(id)) localStorage.setItem(key, JSON.stringify([...list, id].slice(-500)));
+    },
+  };
+}
