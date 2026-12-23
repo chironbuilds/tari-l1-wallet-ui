@@ -53,6 +53,11 @@ export const LIMITS = {
   createPerHour: 20,
   writesPerMinute: 120,
   readsPerMinute: 900,
+  // Whole-relay caps, so no number of clients (however many addresses they come from) can fill the disk.
+  maxVaults: 10_000,
+  maxTotalBytes: 2 * 1024 * 1024 * 1024,
+  // Vaults kept in memory when they are also on disk (the disk copy is always current; this is only a cache).
+  cachedVaults: 256,
 };
 
 const sha256Hex = (value) => crypto.createHash("sha256").update(value).digest("hex");
@@ -72,16 +77,42 @@ export function createRelay({ dataDir, now = () => Date.now(), verifyMember } = 
   if (dataDir) fs.mkdirSync(dataDir, { recursive: true });
   const cache = new Map();
   const buckets = new Map();
+  // Stored size of every vault, for the whole-relay caps (counted from disk at start).
+  const sizes = new Map();
+  let totalBytes = 0;
 
   const fileFor = (vid) => path.join(dataDir, `${vid}.json`);
 
+  if (dataDir) {
+    for (const name of fs.readdirSync(dataDir)) {
+      const vid = name.slice(0, -5);
+      if (!name.endsWith(".json") || !HEX64.test(vid)) continue;
+      try {
+        const size = fs.statSync(path.join(dataDir, name)).size;
+        sizes.set(vid, size);
+        totalBytes += size;
+      } catch { /* gone meanwhile */ }
+    }
+  }
+
+  /** Keeps a vault in memory, dropping the least recently used ones when they are also on disk. */
+  function remember(vid, vault) {
+    cache.delete(vid);
+    cache.set(vid, vault);
+    if (dataDir) while (cache.size > LIMITS.cachedVaults) cache.delete(cache.keys().next().value);
+  }
+
   function load(vid) {
     if (!HEX64.test(vid)) return null;
-    if (cache.has(vid)) return cache.get(vid);
+    if (cache.has(vid)) {
+      const vault = cache.get(vid);
+      remember(vid, vault);
+      return vault;
+    }
     if (!dataDir) return null;
     try {
       const vault = JSON.parse(fs.readFileSync(fileFor(vid), "utf8"));
-      cache.set(vid, vault);
+      remember(vid, vault);
       return vault;
     } catch {
       return null;
@@ -89,12 +120,26 @@ export function createRelay({ dataDir, now = () => Date.now(), verifyMember } = 
   }
 
   function save(vault) {
-    cache.set(vault.vid, vault);
-    if (!dataDir) return;
-    const tmp = `${fileFor(vault.vid)}.${process.pid}.tmp`;
-    fs.writeFileSync(tmp, JSON.stringify(vault), { mode: 0o600 });
-    fs.renameSync(tmp, fileFor(vault.vid));
+    const text = JSON.stringify(vault);
+    const size = Buffer.byteLength(text);
+    if (dataDir) {
+      const tmp = `${fileFor(vault.vid)}.${process.pid}.tmp`;
+      fs.writeFileSync(tmp, text, { mode: 0o600 });
+      fs.renameSync(tmp, fileFor(vault.vid));
+    }
+    totalBytes += size - (sizes.get(vault.vid) ?? 0);
+    sizes.set(vault.vid, size);
+    remember(vault.vid, vault);
   }
+
+  function forget(vid) {
+    cache.delete(vid);
+    totalBytes -= sizes.get(vid) ?? 0;
+    sizes.delete(vid);
+    if (dataDir) fs.rmSync(fileFor(vid), { force: true });
+  }
+
+  const full = () => sizes.size >= LIMITS.maxVaults;
 
   function expired(vault) {
     return now() - vault.touchedAt > LIMITS.ttlMs;
@@ -106,10 +151,7 @@ export function createRelay({ dataDir, now = () => Date.now(), verifyMember } = 
       if (!name.endsWith(".json")) continue;
       const vid = name.slice(0, -5);
       const vault = load(vid);
-      if (vault && expired(vault)) {
-        cache.delete(vid);
-        fs.rmSync(fileFor(vid), { force: true });
-      }
+      if (vault && expired(vault)) forget(vid);
     }
   }
 
@@ -164,6 +206,7 @@ export function createRelay({ dataDir, now = () => Date.now(), verifyMember } = 
     const vid = adoptedId({ vault: body.vault, ...checked });
     const existing = load(vid);
     if (existing && !expired(existing)) return [200, { vid, existing: true }];
+    if (!existing && full()) return [507, { error: "the relay is full" }];
     save({ vid, adopted: true, vault: body.vault, ...checked, tokenHashes: Array(checked.n).fill(null), createdAt: now(), touchedAt: now(), items: {}, bytes: 0 });
     return [200, { vid }];
   }
@@ -172,6 +215,7 @@ export function createRelay({ dataDir, now = () => Date.now(), verifyMember } = 
     if (!allow(client, "create", LIMITS.createPerHour, 3600_000)) return [429, { error: "rate limited" }];
     const checked = validVault(body);
     if (Array.isArray(checked)) return checked;
+    if (full()) return [507, { error: "the relay is full" }];
     const vid = crypto.randomBytes(32).toString("hex");
     save({ vid, ...checked, tokenHashes: Array(checked.n).fill(null), createdAt: now(), touchedAt: now(), items: {}, bytes: 0 });
     return [200, { vid }];
@@ -247,11 +291,13 @@ export function createRelay({ dataDir, now = () => Date.now(), verifyMember } = 
       return existing.value === value ? [200, { ok: true, existing: true }] : [409, { error: "already written" }];
     }
     const count = Object.keys(vault.items).length;
-    if (count >= LIMITS.maxItemsPerVault || vault.bytes + value.length > LIMITS.maxBytesPerVault) {
+    const size = Buffer.byteLength(value);
+    if (count >= LIMITS.maxItemsPerVault || vault.bytes + size > LIMITS.maxBytesPerVault) {
       return [507, { error: "vault is full" }];
     }
+    if (totalBytes + size > LIMITS.maxTotalBytes) return [507, { error: "the relay is full" }];
     vault.items[key] = { value, at: now() };
-    vault.bytes += value.length;
+    vault.bytes += size;
     vault.touchedAt = now();
     save(vault);
     return [200, { ok: true }];
@@ -315,19 +361,23 @@ export function createRelay({ dataDir, now = () => Date.now(), verifyMember } = 
     return [404, { error: "not found" }];
   }
 
-  return { handle, sweepExpired, _cache: cache };
+  return { handle, sweepExpired, _cache: cache, _totals: () => ({ vaults: sizes.size, bytes: totalBytes }) };
 }
 
 // ---------------------------------------------------------------------------------------------
 // HTTP wrapper (only runs when this file is the entry point).
 
-function clientKey(req) {
-  const socketAddress = req.socket.remoteAddress || "unknown";
-  const proxied = ["127.0.0.1", "::1", "::ffff:127.0.0.1"].includes(socketAddress);
-  const forwarded = req.headers["x-client-ip"] ?? req.headers["x-forwarded-for"];
-  return proxied && typeof forwarded === "string" && forwarded.length > 0 && forwarded.length <= 64
-    ? forwarded.split(",")[0].trim()
-    : socketAddress;
+/**
+ * Who a request counts against for the rate limits. Behind the local proxy, only X-Client-IP, which the
+ * proxy must always set itself (overwriting anything the client sent: see VAULT-RELAY.md); never
+ * X-Forwarded-For or any other header a client can write. Anything that does not look like an address
+ * counts as the proxy itself, so a broken proxy setup only makes the limits stricter.
+ */
+export function clientKey(socketAddress, headers) {
+  const socket = socketAddress || "unknown";
+  const proxied = ["127.0.0.1", "::1", "::ffff:127.0.0.1"].includes(socket);
+  const given = headers["x-client-ip"];
+  return proxied && typeof given === "string" && /^[0-9a-fA-F.:]{2,45}$/.test(given) ? given : socket;
 }
 
 export function startServer({ port, bind, dataDir, corsOrigins, verifyMember }) {
@@ -367,7 +417,7 @@ export function startServer({ port, bind, dataDir, corsOrigins, verifyMember }) 
       let status = 500;
       let payload = { error: "server error" };
       try {
-        [status, payload] = relay.handle(req.method, req.url, req.headers, Buffer.concat(chunks).toString("utf8"), clientKey(req));
+        [status, payload] = relay.handle(req.method, req.url, req.headers, Buffer.concat(chunks).toString("utf8"), clientKey(req.socket.remoteAddress, req.headers));
       } catch (error) {
         console.error("vault-relay error", error);
       }
