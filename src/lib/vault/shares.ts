@@ -74,18 +74,18 @@ export function roundStore(wallet: Wallet, vid: string, slot: number) {
   const name = (sid: string) => `${ROUND_PREFIX}${vid}/${slot}/${sid}`;
   const aad = (sid: string) => `${KIND}-round|${vid}|${slot}|${sid}`;
   return {
-    async load(sid: string): Promise<{ round: string; partial?: string } | null> {
+    async load(sid: string): Promise<{ round: string; partial?: string; gates?: string } | null> {
       try {
         const raw = localStorage.getItem(name(sid));
         if (!raw) return null;
-        const opened = await open<{ round: string; partial?: string }>(await keyFor(wallet, 0), aad(sid), raw);
-        if (typeof opened.round !== "string" || (opened.partial !== undefined && typeof opened.partial !== "string")) return null;
+        const opened = await open<{ round: string; partial?: string; gates?: string }>(await keyFor(wallet, 0), aad(sid), raw);
+        if (typeof opened.round !== "string" || (opened.partial !== undefined && typeof opened.partial !== "string") || (opened.gates !== undefined && typeof opened.gates !== "string")) return null;
         return opened;
       } catch {
         return null;
       }
     },
-    async save(sid: string, record: { round: string; partial?: string }): Promise<void> {
+    async save(sid: string, record: { round: string; partial?: string; gates?: string }): Promise<void> {
       localStorage.setItem(name(sid), await seal(await keyFor(wallet, 0), aad(sid), record));
     },
     async remove(sid: string): Promise<void> {

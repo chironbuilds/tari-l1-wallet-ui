@@ -318,6 +318,8 @@ export interface VaultCtx {
 export interface RoundRecord {
   round: string;
   partial?: string;
+  /** The gate signatures this member is about to sign over, saved before signing (see step 6 of advanceSweep). */
+  gates?: string;
 }
 
 export interface RoundStore {
@@ -875,8 +877,19 @@ async function advanceLocked(ctx: VaultCtx, sid: string, opts: AdvanceOptions): 
 
   // 6. All gates in: contribute the partial signature. It is saved before it is posted, and a signed
   // round only ever posts that saved partial again.
+  // The gates it signs over are saved first, and a round never signs over any others: signing twice with
+  // the same one-time nonces over different gates would give away this member's key share. (Gates are
+  // write-once and the partial is saved before it is posted; this holds even if those ever fail.)
   if (live && pos !== null && view.mine.approved && !view.mine.signed && !saved?.partial && view.gates.every((g) => g !== null)) {
-    const partial = ctx.signer.sign(`[${view.gates.join(",")}]`);
+    const gates = `[${view.gates.join(",")}]`;
+    if (saved?.gates !== undefined && saved.gates !== gates) {
+      throw new Error("this wallet already started signing this payment over different approvals and will not sign it again; cancel it and start a new payment");
+    }
+    if (ctx.rounds && saved?.gates !== gates) {
+      saved = { ...(saved ?? { round: ctx.signer.exportRound() }), gates };
+      await ctx.rounds.save(sid, saved);
+    }
+    const partial = ctx.signer.sign(gates);
     await keep(partial);
     await repost();
   }

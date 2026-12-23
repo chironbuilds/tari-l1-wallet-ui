@@ -617,6 +617,54 @@ async function forgedSendReports() {
   }
 }
 
+// A member signs over the gates saved in its round record, never over others (one-time nonces).
+async function gatePin() {
+  const g = await formGroup(2, 3);
+  const funder = new wasm.WasmWallet("esmeralda");
+  const rcp = new wasm.WasmWallet("esmeralda");
+  const [a, , b] = g.members;
+  async function run(tamper) {
+    const d = JSON.parse(funder.createVaultInput(g.setup.record, 5_000_000n));
+    const dep = await flow.postDeposit(a.relay, a.token, { outputJson: d.outputJson, inputMaskHex: d.inputMaskHex, valueMicro: "5000000", fundedAt: Date.now() });
+    const stores = new Map();
+    const storeOf = (slot) => {
+      if (!stores.has(slot)) { const m = new Map(); stores.set(slot, { m, load: async (sid) => (m.has(sid) ? JSON.parse(m.get(sid)) : null), save: async (sid, r) => void m.set(sid, JSON.stringify(r)), remove: async (sid) => void m.delete(sid) }); }
+      return stores.get(slot);
+    };
+    // Member a's signer "crashes" the first time it is asked to sign: after the gates were saved, before signing.
+    let crashes = 1;
+    const aSigner = Object.create(a.signer);
+    aSigner.sign = function (gatesJson) { if (crashes-- > 0) throw new Error("page closed"); return a.signer.sign(gatesJson); };
+    const ctx = (mem) => ({ ...ctxFor(g, mem, 2, 3), ...(mem === a ? { signer: aSigner } : {}), rounds: storeOf(mem.slot), submit: async () => ({ accepted: true, result: "ACCEPTED" }) });
+    const { pid } = await flow.createPaymentRequest(ctx(a), { deposit: dep, recipient: rcp.getAddress().toBase58(), amountMicro: 1_000_000n, feeMicro: 1000n });
+    await flow.joinPayment(ctx(a), pid);
+    await new Promise((r) => setTimeout(r, 5));
+    await flow.joinPayment(ctx(b), pid);
+    let crashed = false;
+    for (let r = 0; r < 12 && !crashed; r++) {
+      for (const mem of [b, a]) {
+        try { await flow.continuePayment(ctx(mem), pid); } catch (e) { if (/page closed/.test(e.message)) crashed = true; else throw e; }
+        if (crashed) break;
+      }
+    }
+    const sid = (await flow.readPayment(ctx(a), pid)).sweep.sid;
+    const rec = await storeOf(a.slot).load(sid);
+    if (tamper) await storeOf(a.slot).save(sid, { ...rec, gates: rec.gates.replace(/[0-9a-f]{8}"/, '00000000"') });
+    let err = null, v = null;
+    for (let r = 0; r < 6 && v?.phase !== "published"; r++) {
+      for (const mem of [a, b]) {
+        try { ({ view: v } = await flow.continuePayment(ctx(mem), pid)); } catch (e) { if (mem === a) err = e; else throw e; }
+      }
+    }
+    return { crashed, rec, err, v, partialPosted: (await flow.readSweep(ctx(b), sid)).partials[(await flow.readSweep(ctx(b), sid)).terms.quorum.indexOf(a.myIndex)] !== null };
+  }
+  const ok = await run(false);
+  check("gates: the gates are saved before signing", ok.crashed && typeof ok.rec?.gates === "string" && !ok.rec.partial);
+  check("gates: after a crash before signing, the same gates are signed and the payment completes", ok.err === null && ok.v?.phase === "published", `${ok.err?.message} ${ok.v?.phase}`);
+  const bad = await run(true);
+  check("gates: a round saved over other gates refuses to sign and posts nothing", /will not sign it again/.test(bad.err?.message ?? "") && !bad.partialPosted && bad.v?.phase !== "published", `${bad.err?.message} ${bad.partialPosted}`);
+}
+
 async function refusedSends() {
   const g = await formGroup(2, 3);
   const funder = new wasm.WasmWallet("esmeralda");
@@ -863,6 +911,7 @@ try {
   await forgedDeposits();
   await forgedSendReports();
   await forgedSessions();
+  await gatePin();
   await asyncPayment(false);
   await asyncPayment(true);
   await runSweep(2, 3, [0, 2], "2-of-3");
