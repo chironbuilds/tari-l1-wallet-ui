@@ -544,11 +544,13 @@ function Unlock({ vault, onBack, openSid, onMoved }: { vault: StoredVault; onBac
   }, [entry, wallet, vault, onOotle, l2.identity, l2.error]);
 
   if (entry) return <VaultHome entry={entry} onBack={onBack} openSid={openSid} />;
+  // A network failure reaching Ootle, not a problem with the vault or the account's funds.
+  const unreachable = !!error && /^(failed to fetch|networkerror when attempting to fetch resource\.?|load failed)$|^the ootle indexer answered 5\d\d$/i.test(error);
   return (
     <div className="space-y-4">
       <BackTitle onBack={onBack} title={vault.label} />
-      {error ? <Note tone="warn">{error}</Note> : <Note>{onOotle && !l2.identity ? "Opening your Ootle account…" : "Opening the vault with your wallet…"}</Note>}
-      {onOotle && error && (
+      {error ? <Note tone="warn">{unreachable ? "Ootle cannot be reached right now (its indexer did not answer), so this vault's board cannot be read. Try again later, or move the vault to the relay below." : error}</Note> : <Note>{onOotle && !l2.identity ? "Opening your Ootle account…" : "Opening the vault with your wallet…"}</Note>}
+      {onOotle && error && !unreachable && (
         <Note>
           Opening a vault on Ootle writes to its board the first time on each device, which needs a little Ootle TARI in this wallet's Ootle
           account for the fee.

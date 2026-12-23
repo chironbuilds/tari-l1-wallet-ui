@@ -402,7 +402,7 @@ async function refreshMoved(entry: Unlocked): Promise<Setup> {
   const { vault } = entry;
   if (entry.failed) throw new Error(entry.failed.message);
   if (vault.threshold && !(await loadShare(entry.wallet, vault.vid))) {
-    throw new Error("Your share of this vault's key is not in this browser. Restore it from your backup file, or ask the other members to repair it.");
+    throw new Error("Your share of this vault's key is not in this browser. Restore it from your backup file. Without one, the other members can still pay from the vault as long as enough of them have theirs.");
   }
   let read;
   try {

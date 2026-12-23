@@ -141,7 +141,7 @@ export async function moveVaultToRelay(p: MoveInput): Promise<MoveResult> {
   let shareHex: string | null = null;
   if (threshold) {
     shareHex = (await loadShare(wallet, stored.vid)) ?? backup?.share ?? null;
-    if (!shareHex) throw new Error("Your share of the vault's key is not in this browser or the backup. Restore it first, or ask the other members to repair it.");
+    if (!shareHex) throw new Error("Your share of the vault's key is not in this browser or the backup file, so you cannot move or sign for this vault from here. Use a backup file made after you joined. Without one, the other members can still pay from the vault as long as enough of them have theirs.");
   }
   const signer = shareHex ? wasm.WasmVaultSigner.fromSecretKeyHex(stored.network, shareHex) : wasm.WasmVaultSigner.fromWallet(wallet, stored.vid);
   const setup: Setup = { members: known.members, joined: stored.n, proofs: stored.n, record: known.record, proofSlots: known.members.map((x) => x.slot) };
