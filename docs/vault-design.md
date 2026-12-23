@@ -2,7 +2,7 @@
 
 Design, cryptography and threat model
 
-Status: running on Esmeralda only. Rust/wasm: `chironbuilds/tari-l1-wasm`, branch `vault-hardening` (PR #4, which carries the commits from PR #3). Wallet and relay: `chironbuilds/tari-l1-wallet-ui`, branch `vault-esmeralda`.
+Status: running on Esmeralda only. Last security audit: 2026-12-23, findings and fixes in section 9. Rust/wasm: `chironbuilds/tari-l1-wasm`, branch `vault-hardening` (PR #4, which carries the commits from PR #3). Wallet and relay: `chironbuilds/tari-l1-wallet-ui`, branch `vault-esmeralda`.
 
 ## 0. Summary
 
@@ -323,7 +323,20 @@ No funds are exposed by any of this, and nothing can be spent without m signatur
 
 **Squatting.** Only the creator (slot 0) may write `keys/to-<n>`: the relay refuses anyone else, and on an Ootle board the client ignores such entries from other slots. Without this rule a member could hand another member a different `K` first, which stalls setup with nobody to blame and gives the victim a different audit key. A claimed member can still fill a vault's 600-item budget. That only stalls; the creator can notice and start a new vault.
 
-**Losing the relay's or board's data.** The funds stay on chain, but a deposit can only be spent with its record (the input mask). The relay drops a vault after 90 idle days, and an Ootle network reset wipes boards. Each member's encrypted backup (section 17) holds the vault key, the policy record and every deposit record, including change: change is otherwise recomputed from the payment's own records, which go with the relay or board. Restoring a backup puts the deposit records back, and change put back that way is used whenever the payment it came from can no longer be read. A threshold member's share also lives only in the browser and the backup.
+**Losing the relay's or board's data.** The funds stay on chain, but a deposit can only be spent with its record (the input mask). The relay drops a vault after 90 idle days, and an Ootle network reset wipes boards. Each member's encrypted backup (section 17) holds the vault key, the policy record and every deposit record, including change: change is otherwise recomputed from the payment's own records, which go with the relay or board. Restoring a backup puts the deposit records back, and change put back that way is used whenever the payment it came from can no longer be read. A threshold member's share also lives only in the browser and the backup. An audited vault can also rebuild lost deposit records from the chain (15.2).
+
+**Flooding the relay.** The relay limits requests per client and, since the 2026-12-23 audit, also caps the number of vaults (10,000) and the bytes stored (2 GiB), and keeps only 256 vaults in memory. It takes the client address only from `X-Client-IP`, only from a loopback connection, and never from `X-Forwarded-For`; in front of it nginx sets that header from Cloudflare's `CF-Connecting-IP` and accepts only Cloudflare's address ranges. Before the fix a client could send its own `X-Client-IP` through nginx and get a fresh limit with every request.
+
+### Members writing false records (2026-12-23 audit, fixed)
+
+Any member can write deposit records, send records and a payment's session, so the wallet checks each against the vault and the chain instead of trusting it.
+
+- **Deposit records.** A record counts only if this vault can spend it: its key matches its id, and `vaultDepositValid` checks that the output carries the vault's script and that the mask opens its commitment to exactly the stated value. Before, a member could show a made-up balance, hide a real deposit behind a record with its id, or plant a record with a wrong mask in every member's recovery kit and backup, which would make the deposit unspendable once the mailbox was gone. Kits, backups and the move to another mailbox now keep only records that pass, and a forged record cannot push a real one out of a merge. Each chain output is counted once however many records name it, so a valid copy of a deposit under a new id does not double the balance.
+- **Send records.** A record saying the network accepted a payment used to mark it sent at any stage, even before it was signed: automatic sending stopped, the deposit counted as used and its change appeared as a new deposit. Now a payment is sent only once this wallet sent it itself or saw one of its outputs on chain (checked at most every 20 seconds). Records written before the final transaction are ignored, by the relay's or board's order rather than the writer's clock. A record's time is the earlier of the writer's time and when this page first saw it, so a time in the future holds nothing back. An unconfirmed report pauses automatic sending for ten minutes (the payment may be in the mempool), then the wallet sends again; a member's own click always sends.
+- **The session of a payment request** must keep the request's receipt terms: a session that waives the recipient's receipt the request asked for, or takes the receipt from another key, is refused.
+- **Signing twice.** A signer restored from its saved approval could sign again over different gate signatures, reusing its one-time nonces over a different challenge and giving away its key share. It was safe only because of the order of saves and posts. The wallet now saves the gates into the sealed round record before signing and refuses to sign over any others.
+
+Each fix has an end-to-end test of the attack, and each check was removed once to see a test fail.
 
 ## 10. Relation to RFC-8001 and RFC-0204
 
@@ -340,9 +353,9 @@ What we did not do, or have not checked:
 ## 11. Not done, in rough order of importance
 
 1. Direct vault-to-vault migration, so retiring a member is one payment and not a payment out plus a deposit. Also: restart without the requester's click when a signer stalls, and a rate limit on requests per member (section 9, "Obstruction by one member").
-2. Bind the member list into the vault id (see section 9). Opt-in public history: the address binding (15.1) is client code only; the audit key (15.2) is built and still needs a live test and a deposit-acceptance check.
+2. Bind the member list into the vault id (see section 9). Opt-in public history: the address binding (15.1) is client code only; the audit key (15.2) is built, deposit records are checked against the vault (`vaultDepositValid`, section 9), and it still needs a live test with a funded deposit.
 3. ~~Check that the deposit is confirmed before publishing a payment, and report it clearly.~~ Built (section 4, "Checking deposits against the chain"). Still open: a cheap check that a deposit is unspent before signing; the node has no such query, so a spent deposit is found when the send is refused.
-4. Keep local copies of deposit records and add a way to re-seed a new relay, so losing the relay cannot strand members.
+4. ~~Keep local copies of deposit records and add a way to re-seed a new relay, so losing the relay cannot strand members.~~ Built: the recovery kit and the backup file (section 17), moving to another mailbox (19.6), and rebuilding audited deposits from the chain (15.2).
 5. A review of: the plain-sum aggregation argument (3.2), the constant-message gate signatures (3.3), the wrap KDF input (5.3), and the three new primitives in `wallet.rs`.
 6. Validate the fee estimate against live minimum fees under load.
 7. Test a mainnet send with the rebuilt wasm (the wasm is shared with ordinary sends).
@@ -351,13 +364,13 @@ What we did not do, or have not checked:
 
 ## 12. Testing
 
-Rust: 95 unit tests in `tari_l1_wasm` pass (13 of them for the threshold vault, section 18; 13 for the audit key, one for the backup derivations, section 15.4; one for naming the member behind a bad partial, section 16.2), plus the integration suites. New ones cover the member signatures (wrong address, purpose, message), key wrapping (only the addressed wallet opens it, bound to context, fresh per wrap), the derivations (stable per seed and vault, unrelated across vaults and wallets, not the spend key) and the waived receipt (a relay stripping or adding the flag breaks the round).
+Rust: 111 unit tests in `tari_l1_wasm` pass, among them `vaultDepositValid` against forged, wrong-value and other-vault records (13 of them for the threshold vault, section 18; 13 for the audit key, one for the backup derivations, section 15.4; one for naming the member behind a bad partial, section 16.2), plus the integration suites. New ones cover the member signatures (wrong address, purpose, message), key wrapping (only the addressed wallet opens it, bound to context, fresh per wrap), the derivations (stable per seed and vault, unrelated across vaults and wallets, not the spend key) and the waived receipt (a relay stripping or adding the flag breaks the round).
 
-Relay: 15 unit tests covering claims (wrong signer, takeover, replay across vault, slot and purpose), write-once, slot scoping, receipt tokens, key grammar, limits and expiry, a cancel key without a slot, and the arrival time returned with the item list.
+Relay: 22 unit tests covering the vault and byte caps, the memory cache, the client address taken only from `X-Client-IP` on loopback, claims (wrong signer, takeover, replay across vault, slot and purpose), write-once, slot scoping, receipt tokens, key grammar, limits and expiry, a cancel key without a slot, and the arrival time returned with the item list.
 
-End to end, `scripts/vault-e2e.mjs`, against a real relay process and the real wasm: 2-of-3, 3-of-5 and 5-of-7 payments, each run through the consensus internal-consistency validator; a partial payment whose change is spent by a different pair; cancel; concurrent session creation; refusal of a payment that differs from its request; the membership attacks listed in section 9; and the obstruction attacks (cancel by a non-signer, a forged join time, a session with a chosen quorum, and a stalled signer followed by a restart that completes without them).
+End to end, `scripts/vault-e2e.mjs`, against a real relay process and the real wasm: 2-of-3, 3-of-5 and 5-of-7 payments, each run through the consensus internal-consistency validator; a partial payment whose change is spent by a different pair; cancel; concurrent session creation; refusal of a payment that differs from its request; the membership attacks listed in section 9; and the obstruction attacks (cancel by a non-signer, a forged join time, a session with a chosen quorum, and a stalled signer followed by a restart that completes without them). Since the 2026-12-23 audit it also covers the false records of section 9 (forged, shadowing and copied deposit records; early, future-dated and unconfirmed send reports; sessions that change the receipt terms; a signer pinned to other gates) and rebuilding deposits from the chain, including spending a rebuilt one. 251 checks pass, and every check added for the audit was removed once to confirm that a test fails without it.
 
-In a browser, with three throwaway wallets on separate origins and a local relay: creating a vault, automatic joining, enrolment, recovery after wiping browser storage, and the Ready screen.
+In a browser, with three throwaway wallets on separate origins and a local relay: creating a vault, automatic joining, enrolment, recovery after wiping browser storage, and the Ready screen; a threshold payment signed by approvers who were never online together, up to the fully signed transaction (the send was refused because the test deposit was never funded); moving a vault to the relay; a forged send report shown as a report, not as sent; and the chain scan with the audit key.
 
 Not tested: a payment through the UI after the membership change (the headless test covers the logic), the "Start this payment again" button in a browser (the library calls are tested, the button is not), a mainnet send, joining from a second device, a hostile relay under load, and anything by an outside reviewer.
 
@@ -609,7 +622,7 @@ Nothing here should weaken what is built. In particular, replacing commit-then-r
 | Policy record | Binding to a slot | No | The mailbox; the recovery kit; the backup file; the keys, m and n are also in the script on chain |
 | Deposit records (output and blinding factor) | Spending | No, except in an audit vault, where the blinding factor derives from the audit key and the output | The mailbox; the recovery kit; the backup file |
 
-The deposit records were the gap: if the mailbox is lost, a deposit whose blinding factor nobody kept cannot be spent. Every member's browser now keeps them in its recovery kit and the backup carries them, and a vault whose mailbox is lost moves to another one with them (19.6). A threshold vault always has an audit key, so its outputs could also be found on the chain again; that scan is not built.
+The deposit records were the gap: if the mailbox is lost, a deposit whose blinding factor nobody kept cannot be spent. Every member's browser now keeps them in its recovery kit and the backup carries them, and a vault whose mailbox is lost moves to another one with them (19.6). A threshold vault always has an audit key, so its outputs can also be found on the chain again and their records rebuilt (15.2, "Rebuilding lost deposit records").
 
 ### 17.2 What is built: an encrypted backup file
 
@@ -626,11 +639,11 @@ A member can download a backup of a vault from its page and restore it from the 
 
 The same encrypted blob could be written to an Ootle contract under its seed-derived id, so a wallet with only the seed could find it by trying numbers 0, 1, 2 until none is found. The cost is the Ootle fee (only obtainable by burning L1 XTM, about 26 hours on mainnet), Ootle signing in the wallet, a small write-once storage contract that needs publishing and an audit, and the risk of network resets on test networks. A public blob also outlives any later leak of the seed. It should be treated as a convenience copy, with the file as the primary way back.
 
-### 17.4 Proposed: deposits recoverable from the chain
+### 17.4 Deposits recoverable from the chain (built for audited vaults)
 
-Deriving every deposit's and change's blinding factor from the sealing key and the output (as the audit vault does from the audit key) would let a member with `K` recover deposits from the chain alone, removing the relay as a single point of failure for deposit records. Not built.
+In a vault with an audit key, every deposit's and change's blinding factor is readable with the audit key, so a member can rebuild lost deposit records from the chain alone (15.2). Built. For a vault without an audit key, deriving the blinding factors from the sealing key the same way would do the same; not built.
 
-## 18. The threshold vault option (built; not yet run in a browser or against a node)
+## 18. The threshold vault option (built; run in a browser, not yet with a funded deposit)
 
 A second kind of vault, chosen when the vault is created: one group key shared by Shamir sharing, set up by a distributed key generation (DKG) that no one controls. The multisig vault of sections 3 to 5 stays as it is.
 
@@ -685,7 +698,7 @@ Not built or not tested:
 
 - **Naming a cheater in a failed setup** depends on the library: a bad share is named (`Invalid secret share (member N)`), but a member who simply never posts is only seen as missing, with no timeout built.
 - **Losing a share.** Without the saved browser copy and the backup file, that member is out of the vault. If fewer than m members still hold shares, the funds are unrecoverable. A threshold vault on an Ootle board can opt in at creation to shares that are rebuilt from the seed instead (19.5).
-- **Not tested** in a browser (none of the new screens), against a node, or by anyone outside. The glue around the key generation (message handling, the encryption of round 2 packages, the confirmations) has had no outside review.
+- **Run in a browser** on Esmeralda: setup, and a payment signed by approvers who were never online at the same time, up to the fully signed transaction; the node refused it because the test deposit was never funded. **Not tested** with a funded deposit on a node, or by anyone outside. The glue around the key generation (message handling, the encryption of round 2 packages, the confirmations) has had no outside review.
 
 ## 19. Ootle board: the relay replaced by a contract (built; published on Esmeralda)
 
@@ -768,7 +781,7 @@ The vault's funds are outputs on the L1 chain. The board only carries the member
 - **No new setup.** A threshold vault exists so that m members are enough; rebuilding the policy record on the relay would need all n. So each member uses its own checked copy of the setup. Each posts it (`moved/slot<i>/setup`); if any two differ, every member's vault stops and names who differs. The signer checks the record again when it is bound, including that this member's key holds this member's place, and the vault key must give the record's audit key.
 - **A member with nothing left.** Members who moved send copies of the vault key, each in its own name (`keys/slot<from>/to-<to>`, writable only by `from` in an adopted vault; creator-style copies are refused there). A member with only its seed takes the vault key and the setup the others posted: the copies must agree, and a key that does not give the setup's audit key is refused with its sender named. A threshold member still needs its share (browser, backup, or 19.5).
 - **Tested** (end to end with an in-memory board and the real relay): a 2-of-3 threshold vault with an audit key pays with change on the board, gets a second deposit, then the board stops answering. Member 0 moves from its browser's copy of the board alone; member 1 from an old backup file alone; both arrive at the same mailbox, open it with the same setup, and pay from the change without member 2. Member 2 then returns with only its seed and gets the vault key and setup from the others. A member posting a changed setup is named and stops the vault; a wrong vault key from another member is refused and its sender named; the same vault id with another member list lands in another mailbox; the offline board refuses writes. Relay: the adopted id, idempotence, refusals, and key copies only in the sender's own name.
-- **Limits.** Deposits are merged from every member's records, so a deposit that an old backup still lists, but that was spent on the board, appears unspent on the relay; a payment from it is refused by the node (no funds at risk), but the balance shown is too high until then. Proving such spends to the other members (each published payment's final transaction is signed by m members, so one member cannot forge it) is the planned fix. Finding deposits on the chain with the audit key, for a member whose records are all lost, is not built either. Not tested in a browser or with a real outage.
+- **Limits.** Deposits are merged from every member's records, so a deposit that an old backup still lists, but that was spent on the board, appears unspent on the relay; a payment from it is refused by the node (no funds at risk), but the balance shown is too high until then. Proving such spends to the other members (each published payment's final transaction is signed by m members, so one member cannot forge it) is the planned fix. A member whose records are all lost can rebuild audited deposits from the chain (15.2). Run in a browser with three members on a local relay; not tested with a real outage.
 
 ### 19.7 Open problems
 

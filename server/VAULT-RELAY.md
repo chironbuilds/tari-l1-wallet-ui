@@ -30,6 +30,10 @@ header every proxied request counts as one client (stricter, never looser). On t
 per-client limits there are whole-relay caps on the number of vaults and the bytes stored, and
 only a bounded number of vaults is kept in memory.
 
+Cloudflare's address ranges change from time to time (https://www.cloudflare.com/ips-v4 and
+https://www.cloudflare.com/ips-v6). Refresh the allow list when they do: a range missing from it
+refuses the visitors Cloudflare routes through it.
+
 Anyone can run a relay. A vault is not tied to the operator: the funds sit on-chain under the
 m-of-n script, and a new relay only has to be re-seeded with the vault's items.
 
