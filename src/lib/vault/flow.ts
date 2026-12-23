@@ -179,11 +179,35 @@ export async function postDeposit(relay: VaultRelay, token: string, deposit: Omi
   return full;
 }
 
-export async function listDeposits(relay: VaultRelay): Promise<Deposit[]> {
-  const items = await relay.items("dep/");
-  return Object.values(items)
-    .map((v) => v as Deposit)
-    .filter((d) => d && typeof d.id === "string" && typeof d.outputJson === "string" && /^[0-9a-f]{64}$/.test(d.inputMaskHex))
+/**
+ * Whether a deposit record is one this vault can spend: the right shape, stored under its own id when `key` is
+ * given, and checked by the wasm (the output is under the vault's script and the mask opens its commitment to
+ * exactly the stated value). Any member can write a deposit record, so nothing else is counted, shown, kept in a
+ * recovery kit or backup, or carried to a new mailbox: a made-up record would inflate the balance, and one
+ * reusing a real deposit's id would replace that deposit's mask in everyone's copies.
+ */
+export function depositValid(wasm: WasmModule, record: string, d: unknown, key?: string): d is Deposit {
+  const x = d as Partial<Deposit> | null;
+  if (!x || typeof x !== "object" || typeof x.id !== "string" || !/^(?:chg-)?[0-9a-f]{8,64}$/.test(x.id)) return false;
+  if (key !== undefined && key !== `dep/${x.id}`) return false;
+  if (typeof x.outputJson !== "string" || typeof x.inputMaskHex !== "string" || !/^[0-9a-f]{64}$/.test(x.inputMaskHex)) return false;
+  if (typeof x.valueMicro !== "string" || !/^[1-9]\d{0,19}$/.test(x.valueMicro) || BigInt(x.valueMicro) > 0xffffffffffffffffn) return false;
+  if (!Number.isFinite(x.fundedAt)) return false;
+  try {
+    return wasm.vaultDepositValid(record, x.outputJson, x.inputMaskHex, BigInt(x.valueMicro)) === true;
+  } catch {
+    return false;
+  }
+}
+
+/** The vault's deposit records that pass `depositValid`, oldest first. */
+export async function listDeposits(ctx: Pick<VaultCtx, "relay" | "wasm" | "setup">): Promise<Deposit[]> {
+  const record = ctx.setup.record;
+  if (!record) return [];
+  const items = await ctx.relay.items("dep/");
+  return Object.entries(items)
+    .filter((entry): entry is [string, Deposit] => depositValid(ctx.wasm, record, entry[1], entry[0]))
+    .map(([, d]) => d)
     .sort((a, b) => a.fundedAt - b.fundedAt);
 }
 
@@ -544,14 +568,17 @@ export interface AdvanceOptions {
 
 /** A deposit by id: either recorded on the relay, or the change of an earlier published payment. */
 export async function resolveDeposit(ctx: VaultCtx, depositId: string): Promise<Deposit | null> {
-  if (!depositId.startsWith("chg-")) return ctx.relay.get<Deposit>(`dep/${depositId}`);
+  const stored = async () => {
+    const d = await ctx.relay.get<Deposit>(`dep/${depositId}`);
+    return ctx.setup.record && depositValid(ctx.wasm, ctx.setup.record, d, `dep/${depositId}`) ? d : null;
+  };
+  if (!depositId.startsWith("chg-")) return stored();
   const parent = await readSweep(ctx, depositId.slice(4));
   const derived = parent ? changeDepositOf(ctx, parent) : null;
   if (derived) return derived;
   // The payment's records are gone (relay data lost, a new board): a backup restore puts the change back as
   // an ordinary deposit record. Like any deposit record it is checked against the chain when spent.
-  const restored = await ctx.relay.get<Deposit>(`dep/${depositId}`);
-  return restored && restored.id === depositId ? restored : null;
+  return stored();
 }
 
 /** The change of a payment as a new vault deposit; only once that payment was accepted by the network. */
@@ -1208,7 +1235,7 @@ export function stalledSlots(ctx: VaultCtx, view: SweepView): number[] {
  * payment; the computed one wins whenever the payment is still readable.
  */
 export async function readBook(ctx: VaultCtx): Promise<{ deposits: Deposit[]; payments: PaymentSummary[] }> {
-  const [d, ids] = await Promise.all([listDeposits(ctx.relay), listPaymentIds(ctx.relay)]);
+  const [d, ids] = await Promise.all([listDeposits(ctx), listPaymentIds(ctx.relay)]);
   const payments = (await Promise.all(ids.map((id) => readPayment(ctx, id)))).filter((v): v is PaymentSummary => !!v);
   payments.sort((a, b) => b.createdAt - a.createdAt);
   const changes = payments.map((p) => (p.sweep ? changeDepositOf(ctx, p.sweep) : null)).filter((x): x is Deposit => !!x);

@@ -3362,6 +3362,27 @@ export function vaultAuditProbe(audit_secret_hex, commitment_hex, encrypted_data
 }
 
 /**
+ * Whether a deposit record can be spent by this vault: its output carries the vault's policy script, and the
+ * record's mask opens the output's commitment to exactly the record's value. Any member can write a deposit
+ * record, so a wallet counts, shows and keeps only the records that pass; anything else is junk or a forgery.
+ * @param {string} policy_record
+ * @param {string} output_json
+ * @param {string} mask_hex
+ * @param {bigint} value_micro
+ * @returns {boolean}
+ */
+export function vaultDepositValid(policy_record, output_json, mask_hex, value_micro) {
+    const ptr0 = passStringToWasm0(policy_record, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+    const len0 = WASM_VECTOR_LEN;
+    const ptr1 = passStringToWasm0(output_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+    const len1 = WASM_VECTOR_LEN;
+    const ptr2 = passStringToWasm0(mask_hex, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+    const len2 = WASM_VECTOR_LEN;
+    const ret = wasm.vaultDepositValid(ptr0, len0, ptr1, len1, ptr2, len2, value_micro);
+    return ret !== 0;
+}
+
+/**
  * The output hash the chain knows a vault output by: what a base node returns as  and
  * takes in , and what a sweep spends as its input hash. Lets a member check that a
  * deposit is mined before a payment starts.

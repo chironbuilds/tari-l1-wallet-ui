@@ -413,6 +413,42 @@ async function asyncPayment(threshold) {
 
 // A refused send, explained from the chain: this payment already mined, the deposit spent by something
 // else, the deposit never mined, or no answer. Only this browser's own finding stops counting a deposit.
+// Deposit records are written by members, so a wallet counts only records this vault can spend (audit W2).
+async function forgedDeposits() {
+  const g = await formGroup(2, 3, null, true);
+  const [honest, evil, other] = g.members;
+  const ctx = ctxFor(g, other, 2, 3);
+  const funder = new wasm.WasmWallet("esmeralda");
+  const d = JSON.parse(funder.createVaultInput(g.setup.record, 5_000_000n));
+  const real = await flow.postDeposit(honest.relay, honest.token, { outputJson: d.outputJson, inputMaskHex: d.inputMaskHex, valueMicro: "5000000", fundedAt: Date.now() });
+  const d2 = JSON.parse(funder.createVaultInput(g.setup.record, 1_000_000n));
+  // 1: a record under another key claiming the real deposit's id, newer, bigger, with a garbage mask.
+  await evil.relay.put(`dep/${"ee".repeat(4)}`, evil.token, { id: real.id, outputJson: real.outputJson, inputMaskHex: "11".repeat(32), valueMicro: "999000000", fundedAt: Date.now() + 1000 });
+  // 2: a made-up deposit under its own key (a real vault output, wrong mask). 3: a real output, wrong value.
+  await evil.relay.put(`dep/${"ff".repeat(4)}`, evil.token, { id: "ff".repeat(4), outputJson: real.outputJson, inputMaskHex: "22".repeat(32), valueMicro: "5000000000", fundedAt: Date.now() });
+  await evil.relay.put(`dep/${"dd".repeat(4)}`, evil.token, { id: "dd".repeat(4), outputJson: d2.outputJson, inputMaskHex: d2.inputMaskHex, valueMicro: "9000000", fundedAt: Date.now() });
+  // 4: another vault's output with its own correct mask and value.
+  const g2 = await formGroup(2, 3, null, true);
+  const x = JSON.parse(funder.createVaultInput(g2.setup.record, 2_000_000n));
+  await evil.relay.put(`dep/${"cc".repeat(4)}`, evil.token, { id: "cc".repeat(4), outputJson: x.outputJson, inputMaskHex: x.inputMaskHex, valueMicro: "2000000", fundedAt: Date.now() });
+  // and one genuine second deposit, written by the same member: honest records from anyone still count
+  const genuine = await flow.postDeposit(evil.relay, evil.token, { outputJson: d2.outputJson, inputMaskHex: d2.inputMaskHex, valueMicro: "1000000", fundedAt: Date.now() });
+  // 5: a fully valid record (another real vault output, its true mask and value) under another key, claiming the real
+  // deposit's id and newer: valid on its own, so only the key check keeps it from shadowing the 5 tTARI deposit
+  await evil.relay.put(`dep/${"ab".repeat(4)}`, evil.token, { id: real.id, outputJson: d2.outputJson, inputMaskHex: d2.inputMaskHex, valueMicro: "1000000", fundedAt: Date.now() + 2000 });
+  const book = await flow.readBook(ctx);
+  const total = flow.unusedDeposits(book, () => true).reduce((a, y) => a + BigInt(y.valueMicro), 0n);
+  const shown = book.deposits.find((y) => y.id === real.id);
+  check("deposits: a record reusing a real deposit's id under another key does not replace it", shown?.inputMaskHex === real.inputMaskHex && shown?.valueMicro === "5000000");
+  check("deposits: made-up, wrong-value and other-vault records are not counted; genuine ones are", total === 6_000_000n && book.deposits.length === 2 && book.deposits.some((y) => y.id === genuine.id), `${total} from ${book.deposits.map((y) => y.id).join(",")}`);
+  check("deposits: a forged record cannot be resolved for a payment", (await flow.resolveDeposit(ctx, "ff".repeat(4))) === null && (await flow.resolveDeposit(ctx, "dd".repeat(4))) === null && (await flow.resolveDeposit(ctx, real.id))?.inputMaskHex === real.inputMaskHex);
+  // A kit holding a forged record under the real id, merged ahead of a backup holding the real record: the real one survives.
+  const forgedSameId = { ...real, inputMaskHex: "11".repeat(32), valueMicro: "999000000" };
+  const merged = MV.mergeSpendable(wasm, g.setup.record, [], [forgedSameId], [real]);
+  check("deposits: a forged record earlier in a merge does not push out the real record with its id", merged.length === 1 && merged[0].inputMaskHex === real.inputMaskHex && merged[0].valueMicro === "5000000", JSON.stringify(merged.map((y) => [y.id, y.valueMicro])));
+  check("deposits: the recovery kit list holds only the real records", KIT.mergeDeposits(flow.unusedDeposits(book, () => true)).every((y) => flow.depositValid(wasm, g.setup.record, y)));
+}
+
 async function refusedSends() {
   const g = await formGroup(2, 3);
   const funder = new wasm.WasmWallet("esmeralda");
@@ -656,6 +692,7 @@ try {
     throw "live-done";
   }
   await refusedSends();
+  await forgedDeposits();
   await asyncPayment(false);
   await asyncPayment(true);
   await runSweep(2, 3, [0, 2], "2-of-3");
@@ -907,7 +944,7 @@ try {
       // backup file (made before the payment, so it lists deposit A as if unspent). Member 2 is gone.
       const cache0 = new Map([[board.board, board.entries.map((e) => ({ ...e }))]]);
       const memCache = (store) => ({ async load(b) { return [...(store.get(b) ?? [])]; }, async append() {} });
-      const backup1 = { vid: g.vid, network: "esmeralda", m: 2, n: 3, slot: 1, label: "v", me: "m1", createdAt: 1, sealingKey: g.vaultKey, record: g.setup.record, deposits: [depA], share: g.members[1].signer.exportSecretKeyHex(), backend: "ootle", board: "component_" + board.board, addresses: g.addresses, audit: true, members: g.setup.members };
+      const backup1 = { vid: g.vid, network: "esmeralda", m: 2, n: 3, slot: 1, label: "v", me: "m1", createdAt: 1, sealingKey: g.vaultKey, record: g.setup.record, deposits: [depA, { ...depA, id: "f0f0f0f0f0f0f0f0", inputMaskHex: "33".repeat(32) }], share: g.members[1].signer.exportSecretKeyHex(), backend: "ootle", board: "component_" + board.board, addresses: g.addresses, audit: true, members: g.setup.members };
       const stored = (i) => ({ vid: g.vid, label: "v", network: "esmeralda", m: 2, n: 3, slot: i, me: `m${i}`, createdAt: 1, threshold: true, backend: "ootle", board: board.board });
       board.down = true; // nothing reaches the board from here on
       await expectThrow("move: the board is really unreachable now", () => g.members[0].relay.refresh());
@@ -922,6 +959,8 @@ try {
       as(1);
       const r1 = await MV.moveVaultToRelay({ wasm, stored: stored(1), wallet: g.members[1].wallet, base, board: null, backup: backup1 });
       check("move: member 1 moves from its backup file alone, to the same place", r1.vault.relayId === r0.vault.relayId, r1.sources.join("; "));
+      check("move: a forged deposit record in the backup is not carried to the new mailbox",
+        !Object.keys(await new VaultRelay(base, g.vid, null, r1.vault.relayId).rawItems("dep/")).includes("dep/f0f0f0f0f0f0f0f0"));
       // Both open the moved vault and pay from the change, without member 2.
       const open = async (i, r) => {
         as(i);

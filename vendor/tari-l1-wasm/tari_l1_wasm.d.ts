@@ -818,6 +818,13 @@ export function vaultAuditOpen(policy_record: string, audit_secret_hex: string, 
 export function vaultAuditProbe(audit_secret_hex: string, commitment_hex: string, encrypted_data_hex: string, sender_offset_hex: string): string;
 
 /**
+ * Whether a deposit record can be spent by this vault: its output carries the vault's policy script, and the
+ * record's mask opens the output's commitment to exactly the record's value. Any member can write a deposit
+ * record, so a wallet counts, shows and keeps only the records that pass; anything else is junk or a forgery.
+ */
+export function vaultDepositValid(policy_record: string, output_json: string, mask_hex: string, value_micro: bigint): boolean;
+
+/**
  * The output hash the chain knows a vault output by: what a base node returns as  and
  * takes in , and what a sweep spends as its input hash. Lets a member check that a
  * deposit is mined before a payment starts.

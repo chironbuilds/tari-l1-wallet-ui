@@ -13,7 +13,7 @@
 import type * as Wasm from "@chironbuilder/tari-l1-wasm";
 import { importSecretKey } from "./crypto";
 import { readThresholdSetup } from "./dkg";
-import { bindSigner, deriveAudit, readBook, readSetup, unusedDeposits, type Deposit, type Setup, type VaultCtx } from "./flow";
+import { bindSigner, depositValid, deriveAudit, readBook, readSetup, unusedDeposits, type Deposit, type Setup, type VaultCtx } from "./flow";
 import { mergeDeposits, loadKit, saveKit, validSetup, type KnownSetup, type RecoveryKit } from "./kit";
 import { claimMySlot, fetchVaultKey, fetchVaultKeyCopies, sendVaultKeyCopies, spendKeyOf } from "./membership";
 import { OotleVaultRelay, type BoardChain, type EntryCache } from "./ootleBoard";
@@ -88,6 +88,12 @@ const auditKeyOf = (record: string): string | undefined => {
 };
 
 /** Moves this member's side of the vault to the relay. Safe to run again; every step is idempotent. */
+/** Merges deposit lists (earlier lists win on the same id), keeping only records this vault can spend. Each list
+ *  is checked before merging, so a forged record cannot take a real deposit's id and push the real one out. */
+export function mergeSpendable(wasm: WasmModule, record: string, ...lists: Deposit[][]): Deposit[] {
+  return mergeDeposits(...lists.map((list) => list.filter((d) => depositValid(wasm, record, d))));
+}
+
 export async function moveVaultToRelay(p: MoveInput): Promise<MoveResult> {
   const { wasm, stored, wallet, board } = p;
   if (stored.relayId) throw new Error("This vault is already on the relay.");
@@ -168,7 +174,10 @@ export async function moveVaultToRelay(p: MoveInput): Promise<MoveResult> {
     }
     if (kit?.deposits.length) sources.push("deposits: this browser");
     if (backup?.deposits.length) sources.push("deposits: backup file");
-    const deposits = mergeDeposits(fromBoard, kit?.deposits ?? [], backup?.deposits ?? []);
+    // Kits and backups made before deposit records were checked may hold a forged one: only what this vault
+    // can spend is carried over. Each list is checked before merging, so a forged record that reuses a real
+    // deposit's id cannot win the merge and push the genuine record out.
+    const deposits = mergeSpendable(wasm, known.record, fromBoard, kit?.deposits ?? [], backup?.deposits ?? []);
 
     // The relay: adopt (every member arrives at the same id), claim this place, post what this member holds.
     p.onStep?.("Opening the vault's mailbox on the relay…");

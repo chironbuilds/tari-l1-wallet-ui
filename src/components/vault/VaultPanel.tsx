@@ -18,6 +18,7 @@ import { saveShare } from "../../lib/vault/shares";
 import { boardMetaText, openBoard, parseBoardMeta } from "../../lib/vault/runtime";
 import { moveVaultToRelay, offlineBoard } from "../../lib/vault/move";
 import { loadKit, saveKit } from "../../lib/vault/kit";
+import { depositValid } from "../../lib/vault/flow";
 import { browserEntryCache } from "../../lib/vault/boardCache";
 import type { BackupContent } from "../../lib/vault/backup";
 import type { OotleVaultRelay } from "../../lib/vault/ootleBoard";
@@ -87,7 +88,7 @@ function List({ vaults, setView, refresh }: { vaults: StoredVault[]; setView: (v
       if (b.share) await saveShare(wallet, 0, b.vid, b.share);
       // The recovery kit, so the vault can move off its board later even if that board is gone by then.
       if (b.sealingKey && b.addresses && b.record && b.members && !(await loadKit(wallet, b.vid))) {
-        await saveKit(wallet, b.vid, { sealingKey: b.sealingKey, addresses: b.addresses, audit: !!b.audit, threshold: !!b.share, setup: { record: b.record, members: b.members }, deposits: b.deposits });
+        await saveKit(wallet, b.vid, { sealingKey: b.sealingKey, addresses: b.addresses, audit: !!b.audit, threshold: !!b.share, setup: { record: b.record, members: b.members }, deposits: b.deposits.filter((d) => depositValid(wasm, b.record!, d)) });
       }
       saveVault(stored);
       const entry = await unlockVault(stored, wallet, l2.identity ? { account: l2.identity.account } : null);
@@ -95,6 +96,8 @@ function List({ vaults, setView, refresh }: { vaults: StoredVault[]; setView: (v
       let restored = 0;
       if (entry.relay.hasKey) {
         for (const d of b.deposits) {
+          // Only records this vault can spend go back (a backup made before records were checked may hold a forged one).
+          if (!b.record || !depositValid(wasm, b.record, d)) continue;
           try { if (await entry.relay.put(`dep/${d.id}`, entry.token, d)) restored++; } catch { /* already there, or the server refused */ }
         }
       }
