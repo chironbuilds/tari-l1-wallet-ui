@@ -33,6 +33,8 @@ export interface AuditLedger {
   unspentCount: number;
   /** The readable vault outputs not spent in the blocks read: hash, amount, height mined. */
   unspent: { hash: string; valueMicro: bigint; height: number }[];
+  /** Of `AuditDeps.watch`, the outputs seen spent in the blocks read. */
+  spentWatched: string[];
 }
 
 export interface AuditDeps {
@@ -42,6 +44,8 @@ export interface AuditDeps {
   fetchFull?: (height: number, commitments: string[], hashes: Map<string, string>) => Promise<Map<string, ScanOutput>>;
   /** Hex of the vault's script, to compare with a full output. */
   scriptHex: string;
+  /** Output hashes to report if a block spends them (the vault's deposit records), readable by the audit key or not. */
+  watch?: Set<string>;
 }
 
 export function wasmAuditDeps(wasm: WasmModule, record: string, secretHex: string, fetchFull?: AuditDeps["fetchFull"]): AuditDeps {
@@ -61,7 +65,7 @@ export function wasmAuditDeps(wasm: WasmModule, record: string, secretHex: strin
 
 /** Builds the ledger from blocks in ascending height order. Pure apart from `deps.fetchFull`. */
 export async function buildLedger(blocks: ScanBlock[], deps: AuditDeps, into?: LedgerState): Promise<LedgerState> {
-  const state: LedgerState = into ?? { known: new Map(), entries: [] };
+  const state: LedgerState = into ?? { known: new Map(), entries: [], spentWatched: new Set() };
   for (const block of [...blocks].sort((a, b) => a.height - b.height)) {
     const hits = block.outputs
       .map((o) => ({ o, value: deps.probe(o) }))
@@ -90,6 +94,7 @@ export async function buildLedger(blocks: ScanBlock[], deps: AuditDeps, into?: L
     // Spends of known vault outputs in this block.
     let spent = 0n;
     for (const h of block.inputHashes ?? []) {
+      if (deps.watch?.has(h)) state.spentWatched.add(h);
       const k = state.known.get(h);
       if (k && !k.spent) {
         k.spent = true;
@@ -113,6 +118,7 @@ export async function buildLedger(blocks: ScanBlock[], deps: AuditDeps, into?: L
 export interface LedgerState {
   known: Map<string, { value: bigint; spent: boolean; height: number }>;
   entries: AuditEntry[];
+  spentWatched: Set<string>;
 }
 
 export function summarize(state: LedgerState): AuditLedger {
@@ -124,7 +130,7 @@ export function summarize(state: LedgerState): AuditLedger {
       unspent.push({ hash, valueMicro: k.value, height: k.height });
     }
   }
-  return { entries: state.entries, balanceMicro: balance, unspentCount: unspent.length, unspent };
+  return { entries: state.entries, balanceMicro: balance, unspentCount: unspent.length, unspent, spentWatched: [...state.spentWatched] };
 }
 
 /** Scans [from, to] in windows and returns the ledger. `scan` is `rpcBlockBatch` in the app. */
@@ -144,5 +150,5 @@ export async function auditScan(
     state = await buildLedger(await scan(h, hi), deps, state);
     onProgress?.(hi);
   }
-  return summarize(state ?? { known: new Map(), entries: [] });
+  return summarize(state ?? { known: new Map(), entries: [], spentWatched: new Set() });
 }

@@ -1389,6 +1389,35 @@ export async function recoverFromChain(ctx: VaultCtx, hashes: string[], fetchOut
   return added;
 }
 
+/** The output hash of every deposit this wallet counts (for a chain scan to watch), with the records naming it. */
+export async function depositsByOutput(ctx: VaultCtx): Promise<Map<string, string[]>> {
+  const out = new Map<string, string[]>();
+  for (const d of (await readBook(ctx)).deposits) {
+    let hash: string;
+    try { hash = ctx.wasm.vaultOutputHash(ctx.network, d.outputJson); } catch { continue; }
+    out.set(hash, [...(out.get(hash) ?? []), d.id]);
+  }
+  return out;
+}
+
+/**
+ * Deposits a chain scan saw spent: this browser stops counting them (`ctx.spent`, as when its own send finds a
+ * deposit spent). An old backup or kit can list a deposit spent long ago; without this its balance shows too
+ * high until a payment from it is refused. Only this browser's own reading of the chain counts, never another
+ * member's record. Returns how many deposits were marked.
+ */
+export function markSpentFromChain(ctx: VaultCtx, byOutput: Map<string, string[]>, spentHashes: string[]): number {
+  if (!ctx.spent) return 0;
+  let n = 0;
+  for (const h of new Set(spentHashes)) {
+    const ids = byOutput.get(h);
+    if (!ids) continue;
+    for (const id of ids) ctx.spent.add(id);
+    n++;
+  }
+  return n;
+}
+
 /**
  * One record per chain output. Any member can post a valid copy of a real deposit under a new id; counted
  * twice it would show money the vault does not have. Kept from each group: the records a payment (not

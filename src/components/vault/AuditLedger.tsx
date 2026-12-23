@@ -29,15 +29,26 @@ export function decodeAuditPackage(text: string): AuditPackage | null {
 }
 
 /** Incoming and outgoing amounts of a vault, read from the chain with the audit secret. */
-export function AuditLedger({ pkg, onRecover }: { pkg: AuditPackage; onRecover?: (hashes: string[]) => Promise<number> }) {
+/** What a member of the vault (not an outside auditor) does with a scan: check its records against the chain. */
+export interface MemberScan {
+  /** Output hashes of the deposits this wallet counts, with the records naming each. */
+  watch: () => Promise<Map<string, string[]>>;
+  /** Stops counting the deposits seen spent; returns how many. Local to this browser. */
+  markSpent: (byOutput: Map<string, string[]>, spent: string[]) => number;
+  /** Posts records for unspent vault outputs the records miss; returns how many. */
+  recover: (hashes: string[]) => Promise<number>;
+}
+
+export function AuditLedger({ pkg, member }: { pkg: AuditPackage; member?: MemberScan }) {
   const toast = useToast();
   const [recovering, setRecovering] = useState(false);
+  const [spentNote, setSpentNote] = useState<string | null>(null);
 
   async function recover(hashes: string[]) {
-    if (!onRecover) return;
+    if (!member) return;
     setRecovering(true);
     try {
-      const n = await onRecover(hashes);
+      const n = await member.recover(hashes);
       toast(n > 0
         ? { tone: "success", title: `Added ${n} deposit${n === 1 ? "" : "s"}`, message: "They were on the chain but missing from the vault's records. Every member now sees them." }
         : { tone: "info", title: "Nothing to add", message: "Every vault output found on the chain is already in the vault's records." });
@@ -57,6 +68,7 @@ export function AuditLedger({ pkg, onRecover }: { pkg: AuditPackage; onRecover?:
     setBusy(true);
     stop.current = false;
     setLedger(null);
+    setSpentNote(null);
     try {
       const tip = (await rpcTip()).height;
       const from = start.trim()
@@ -66,6 +78,8 @@ export function AuditLedger({ pkg, onRecover }: { pkg: AuditPackage; onRecover?:
           : NaN;
       if (!Number.isFinite(from)) throw new Error("Enter the block height to start from.");
       const deps = wasmAuditDeps(wasm, pkg.record, pkg.secretHex, (h, commitments, hashes) => rpcFullOutputs(h, commitments, hashes));
+      const byOutput = member ? await member.watch() : null;
+      if (byOutput) deps.watch = new Set(byOutput.keys());
       const out = await auditScan(
         (a, b) => rpcBlockBatch(a, b),
         deps,
@@ -75,6 +89,10 @@ export function AuditLedger({ pkg, onRecover }: { pkg: AuditPackage; onRecover?:
         () => stop.current,
       );
       setLedger(out);
+      if (member && byOutput) {
+        const n = member.markSpent(byOutput, out.spentWatched);
+        if (n > 0) setSpentNote(`${n} deposit${n === 1 ? " this wallet counted was" : "s this wallet counted were"} already spent on the chain (for example listed by an old backup). This wallet no longer counts ${n === 1 ? "it" : "them"}.`);
+      }
       setProgress(stop.current ? "Stopped early. The list below covers only the blocks read." : `Read blocks ${from} to ${tip}.`);
     } catch (e) {
       toast({ tone: "error", title: "Could not read the chain", message: e instanceof Error ? e.message : String(e) });
@@ -100,7 +118,8 @@ export function AuditLedger({ pkg, onRecover }: { pkg: AuditPackage; onRecover?:
             Readable balance: <b>{formatMicro(ledger.balanceMicro)} tXTM</b> in {ledger.unspentCount} output{ledger.unspentCount === 1 ? "" : "s"}
           </p>
           {ledger.entries.length === 0 && <Note>No vault activity found in these blocks.</Note>}
-          {onRecover && ledger.unspent.length > 0 && (
+          {spentNote && <Note tone="warn">{spentNote}</Note>}
+          {member && ledger.unspent.length > 0 && (
             <div className="space-y-1">
               <Button variant="outline" loading={recovering} onClick={() => void recover(ledger.unspent.map((u) => u.hash))}>Add any missing deposits to the vault</Button>
               <p className="text-xs text-zinc-500">

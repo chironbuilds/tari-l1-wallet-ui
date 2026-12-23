@@ -730,6 +730,31 @@ async function recoveredDeposits() {
   if (v?.finalTx) wasm.WasmVaultAssembler.validateFinal(g.setup.record, v.finalTx, 10n);
 }
 
+// A chain scan tells this browser which deposit records name outputs already spent (an old backup's, say).
+async function spentFromChain() {
+  const g = await formGroup(2, 3, undefined, true);
+  const funder = new wasm.WasmWallet("esmeralda");
+  const [a, evil] = g.members;
+  const H = (json) => wasm.vaultOutputHash("esmeralda", json);
+  const spentSet = () => { const s = new Set(); return { has: (x) => s.has(x), add: (x) => void s.add(x) }; };
+  const ctx = { ...ctxFor(g, a, 2, 3), spent: spentSet() };
+  const mk = async (v) => { const d = JSON.parse(funder.createVaultInput(g.setup.record, v)); return flow.postDeposit(a.relay, a.token, { outputJson: d.outputJson, inputMaskHex: d.inputMaskHex, valueMicro: String(v), fundedAt: Date.now() }); };
+  const old = await mk(3_000_000n), live = await mk(2_000_000n);
+  await evil.relay.put(`dep/${"cd".repeat(8)}`, evil.token, { ...old, id: "cd".repeat(8) });
+  const byOutput = await flow.depositsByOutput(ctx);
+  check("spent scan: every counted deposit is watched by its output hash", byOutput.size === 2 && byOutput.has(H(old.outputJson)) && byOutput.has(H(live.outputJson)));
+  // The scan starts after both deposits were mined; one block spends the old one (and some unrelated output).
+  const blocks = [{ height: 500, outputs: [], inputHashes: ["ff".repeat(32), H(old.outputJson)] }];
+  const deps = { probe: () => null, scriptHex: "", watch: new Set(byOutput.keys()) };
+  const ledger = A.summarize(await A.buildLedger(blocks, deps));
+  check("spent scan: the scan reports the watched output it saw spent, and only that", ledger.spentWatched.length === 1 && ledger.spentWatched[0] === H(old.outputJson));
+  const n = flow.markSpentFromChain(ctx, byOutput, ledger.spentWatched);
+  const book = await flow.readBook(ctx);
+  check("spent scan: the spent deposit, and any copy of its record, is no longer counted", n === 1 && book.deposits.length === 1 && book.deposits[0].id === live.id, book.deposits.map((d) => d.id).join(","));
+  const other = await flow.readBook({ ...ctxFor(g, evil, 2, 3), spent: spentSet() });
+  check("spent scan: it is this browser's finding only; another browser still counts it until its own scan", other.deposits.length === 2);
+}
+
 async function refusedSends() {
   const g = await formGroup(2, 3);
   const funder = new wasm.WasmWallet("esmeralda");
@@ -978,6 +1003,7 @@ try {
   await forgedSessions();
   await gatePin();
   await recoveredDeposits();
+  await spentFromChain();
   await asyncPayment(false);
   await asyncPayment(true);
   await runSweep(2, 3, [0, 2], "2-of-3");

@@ -6,7 +6,7 @@ import { useToast } from "../toast";
 import { formatMicro, tariToMicro, truncMiddle } from "../../lib/format";
 import { FEATURES_AND_SCRIPTS_BYTES, broadcastBaseUrl, parseAddress, submitViaMiddleware } from "../../lib/tari";
 import {
-  continuePayment, createPaymentRequest, depositMined, forgetFinishedRounds, joinPayment, postDeposit, readBook, recoverFromChain, unusedDeposits,
+  continuePayment, createPaymentRequest, depositMined, forgetFinishedRounds, joinPayment, postDeposit, depositsByOutput, markSpentFromChain, readBook, recoverFromChain, unusedDeposits,
   type Deposit, type PaymentSummary, type RecipientLink, type Setup,
 } from "../../lib/vault/flow";
 import { keepKitDeposits, refreshSetup, wasm, type Unlocked } from "../../lib/vault/runtime";
@@ -16,7 +16,7 @@ import { PaymentCard } from "./PaymentCard";
 import { createBackup } from "../../lib/vault/backup";
 import { loadShare } from "../../lib/vault/shares";
 import { loadVaults, saveVault } from "../../lib/vault/storage";
-import { AuditLedger, encodeAuditPackage } from "./AuditLedger";
+import { AuditLedger, encodeAuditPackage, type MemberScan } from "./AuditLedger";
 import { Note, Step, usePoll } from "./shared";
 
 const FEE_PER_GRAM = 5n;
@@ -246,10 +246,18 @@ function Ready({ entry, onBack, openSid }: { entry: Unlocked; onBack: () => void
           audit={ctx.audit}
           record={ctx.setup.record!}
           createdAt={vault.createdAt}
-          onRecover={async (hashes) => {
-            const added = await recoverFromChain(ctx, hashes, (h) => rpcFetchOutputJson(h));
-            bump((n) => n + 1);
-            return added.length;
+          member={{
+            watch: () => depositsByOutput(ctx),
+            markSpent: (byOutput, spent) => {
+              const n = markSpentFromChain(ctx, byOutput, spent);
+              if (n > 0) bump((x) => x + 1);
+              return n;
+            },
+            recover: async (hashes) => {
+              const added = await recoverFromChain(ctx, hashes, (h) => rpcFetchOutputJson(h));
+              bump((x) => x + 1);
+              return added.length;
+            },
           }}
         />
       )}
@@ -338,7 +346,7 @@ function BackupCard({ entry, deposits, onSaved }: { entry: Unlocked; deposits: D
   );
 }
 
-function AuditCard({ audit, record, createdAt, onRecover }: { audit: { secretHex: string; publicHex: string }; record: string; createdAt: number; onRecover?: (hashes: string[]) => Promise<number> }) {
+function AuditCard({ audit, record, createdAt, member }: { audit: { secretHex: string; publicHex: string }; record: string; createdAt: number; member?: MemberScan }) {
   const [shown, setShown] = useState(false);
   const pkg = { record, secretHex: audit.secretHex, createdAt };
   return (
@@ -368,7 +376,7 @@ function AuditCard({ audit, record, createdAt, onRecover }: { audit: { secretHex
         </div>
       )}
     </Card>
-    <AuditLedger pkg={pkg} onRecover={onRecover} />
+    <AuditLedger pkg={pkg} member={member} />
     </>
   );
 }
