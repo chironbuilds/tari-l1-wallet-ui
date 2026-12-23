@@ -6,11 +6,12 @@ import { useToast } from "../toast";
 import { formatMicro, tariToMicro, truncMiddle } from "../../lib/format";
 import { FEATURES_AND_SCRIPTS_BYTES, broadcastBaseUrl, parseAddress, submitViaMiddleware } from "../../lib/tari";
 import {
-  continuePayment, createPaymentRequest, depositMined, forgetFinishedRounds, joinPayment, postDeposit, readBook, unusedDeposits,
+  continuePayment, createPaymentRequest, depositMined, forgetFinishedRounds, joinPayment, postDeposit, readBook, recoverFromChain, unusedDeposits,
   type Deposit, type PaymentSummary, type RecipientLink, type Setup,
 } from "../../lib/vault/flow";
 import { keepKitDeposits, refreshSetup, wasm, type Unlocked } from "../../lib/vault/runtime";
 import { inviteFor, linkUrl } from "../../lib/vault/links";
+import { rpcFetchOutputJson } from "../../lib/rpc";
 import { PaymentCard } from "./PaymentCard";
 import { createBackup } from "../../lib/vault/backup";
 import { loadShare } from "../../lib/vault/shares";
@@ -240,7 +241,18 @@ function Ready({ entry, onBack, openSid }: { entry: Unlocked; onBack: () => void
         <Note tone="warn">Download a backup before you add funds. Your share of this vault's key exists only in this browser until you do.</Note>
       )}
 
-      {ctx.audit && <AuditCard audit={ctx.audit} record={ctx.setup.record!} createdAt={vault.createdAt} />}
+      {ctx.audit && (
+        <AuditCard
+          audit={ctx.audit}
+          record={ctx.setup.record!}
+          createdAt={vault.createdAt}
+          onRecover={async (hashes) => {
+            const added = await recoverFromChain(ctx, hashes, (h) => rpcFetchOutputJson(h));
+            bump((n) => n + 1);
+            return added.length;
+          }}
+        />
+      )}
 
       {mode === "home" && (
         <div className="flex flex-wrap gap-2.5">
@@ -326,7 +338,7 @@ function BackupCard({ entry, deposits, onSaved }: { entry: Unlocked; deposits: D
   );
 }
 
-function AuditCard({ audit, record, createdAt }: { audit: { secretHex: string; publicHex: string }; record: string; createdAt: number }) {
+function AuditCard({ audit, record, createdAt, onRecover }: { audit: { secretHex: string; publicHex: string }; record: string; createdAt: number; onRecover?: (hashes: string[]) => Promise<number> }) {
   const [shown, setShown] = useState(false);
   const pkg = { record, secretHex: audit.secretHex, createdAt };
   return (
@@ -356,7 +368,7 @@ function AuditCard({ audit, record, createdAt }: { audit: { secretHex: string; p
         </div>
       )}
     </Card>
-    <AuditLedger pkg={pkg} />
+    <AuditLedger pkg={pkg} onRecover={onRecover} />
     </>
   );
 }

@@ -31,6 +31,8 @@ export interface AuditLedger {
   /** Readable vault outputs that have not been spent. */
   balanceMicro: bigint;
   unspentCount: number;
+  /** The readable vault outputs not spent in the blocks read: hash, amount, height mined. */
+  unspent: { hash: string; valueMicro: bigint; height: number }[];
 }
 
 export interface AuditDeps {
@@ -96,7 +98,7 @@ export async function buildLedger(blocks: ScanBlock[], deps: AuditDeps, into?: L
     }
     let change = 0n;
     for (const f of found) {
-      state.known.set(f.hash, { value: f.value, spent: false });
+      state.known.set(f.hash, { value: f.value, spent: false, height: block.height });
       if (spent > 0n) change += f.value;
       else state.entries.push({ height: block.height, timestamp: block.timestamp, kind: "in", valueMicro: f.value, note: "deposit", verified: f.verified });
     }
@@ -109,20 +111,20 @@ export async function buildLedger(blocks: ScanBlock[], deps: AuditDeps, into?: L
 }
 
 export interface LedgerState {
-  known: Map<string, { value: bigint; spent: boolean }>;
+  known: Map<string, { value: bigint; spent: boolean; height: number }>;
   entries: AuditEntry[];
 }
 
 export function summarize(state: LedgerState): AuditLedger {
   let balance = 0n;
-  let count = 0;
-  for (const k of state.known.values()) {
+  const unspent: AuditLedger["unspent"] = [];
+  for (const [hash, k] of state.known) {
     if (!k.spent) {
       balance += k.value;
-      count++;
+      unspent.push({ hash, valueMicro: k.value, height: k.height });
     }
   }
-  return { entries: state.entries, balanceMicro: balance, unspentCount: count };
+  return { entries: state.entries, balanceMicro: balance, unspentCount: unspent.length, unspent };
 }
 
 /** Scans [from, to] in windows and returns the ledger. `scan` is `rpcBlockBatch` in the app. */

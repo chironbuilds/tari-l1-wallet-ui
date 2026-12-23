@@ -1345,6 +1345,51 @@ export async function readBook(ctx: VaultCtx): Promise<{ deposits: Deposit[]; pa
 }
 
 /**
+ * Rebuilds deposit records from the chain with the audit key, for outputs the vault's records no longer
+ * cover (a lost relay or board, no kit, no backup). `hashes` are unspent vault outputs from an audit scan;
+ * `fetchOutput` returns an output's full JSON by hash, or null. Each output is opened with the audit
+ * secret, which also checks the vault's script, then passes `depositValid` like any record before it is
+ * posted. Outputs any record already names are skipped. Returns the records added.
+ */
+export async function recoverFromChain(ctx: VaultCtx, hashes: string[], fetchOutput: (hash: string) => Promise<string | null>): Promise<Deposit[]> {
+  const record = ctx.setup.record;
+  if (!record || !ctx.audit) throw new Error("this vault has no audit key, so its deposits cannot be read from the chain");
+  const book = await readBook(ctx);
+  const have = new Set<string>();
+  for (const d of book.deposits) {
+    try { have.add(ctx.wasm.vaultOutputHash(ctx.network, d.outputJson)); } catch { /* unreadable: not a match */ }
+  }
+  const added: Deposit[] = [];
+  for (const hash of new Set(hashes.map((h) => h.toLowerCase()))) {
+    if (!/^[0-9a-f]{64}$/.test(hash) || have.has(hash)) continue;
+    const json = await fetchOutput(hash);
+    if (!json) continue;
+    let opened: { valueMicro: string; maskHex: string } | null;
+    try {
+      if (ctx.wasm.vaultOutputHash(ctx.network, json) !== hash) continue;
+      opened = JSON.parse(ctx.wasm.vaultAuditOpen(record, ctx.audit.secretHex, json)) as typeof opened;
+    } catch {
+      continue;
+    }
+    if (!opened) continue;
+    // The id comes from the hash; records are write-once, so if another member took that id with something
+    // else, the next part of the hash is used.
+    for (const at of [0, 16, 32, 48]) {
+      const dep: Deposit = { id: hash.slice(at, at + 16), outputJson: json, inputMaskHex: opened.maskHex, valueMicro: opened.valueMicro, fundedAt: Date.now(), note: "found on the chain" };
+      if (!depositValid(ctx.wasm, record, dep, `dep/${dep.id}`)) break;
+      let posted = false;
+      try { posted = await ctx.relay.put(`dep/${dep.id}`, ctx.token, dep); } catch { posted = false; }
+      if (posted) {
+        added.push(dep);
+        have.add(hash);
+        break;
+      }
+    }
+  }
+  return added;
+}
+
+/**
  * One record per chain output. Any member can post a valid copy of a real deposit under a new id; counted
  * twice it would show money the vault does not have. Kept from each group: the records a payment (not
  * cancelled) uses, else one change record (it comes from a sent payment), else the oldest. A group with a

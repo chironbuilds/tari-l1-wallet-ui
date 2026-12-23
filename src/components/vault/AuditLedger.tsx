@@ -29,8 +29,24 @@ export function decodeAuditPackage(text: string): AuditPackage | null {
 }
 
 /** Incoming and outgoing amounts of a vault, read from the chain with the audit secret. */
-export function AuditLedger({ pkg }: { pkg: AuditPackage }) {
+export function AuditLedger({ pkg, onRecover }: { pkg: AuditPackage; onRecover?: (hashes: string[]) => Promise<number> }) {
   const toast = useToast();
+  const [recovering, setRecovering] = useState(false);
+
+  async function recover(hashes: string[]) {
+    if (!onRecover) return;
+    setRecovering(true);
+    try {
+      const n = await onRecover(hashes);
+      toast(n > 0
+        ? { tone: "success", title: `Added ${n} deposit${n === 1 ? "" : "s"}`, message: "They were on the chain but missing from the vault's records. Every member now sees them." }
+        : { tone: "info", title: "Nothing to add", message: "Every vault output found on the chain is already in the vault's records." });
+    } catch (e) {
+      toast({ tone: "error", title: "Could not add the deposits", message: e instanceof Error ? e.message : String(e) });
+    } finally {
+      setRecovering(false);
+    }
+  }
   const [start, setStart] = useState("");
   const [busy, setBusy] = useState(false);
   const [progress, setProgress] = useState("");
@@ -84,6 +100,15 @@ export function AuditLedger({ pkg }: { pkg: AuditPackage }) {
             Readable balance: <b>{formatMicro(ledger.balanceMicro)} tXTM</b> in {ledger.unspentCount} output{ledger.unspentCount === 1 ? "" : "s"}
           </p>
           {ledger.entries.length === 0 && <Note>No vault activity found in these blocks.</Note>}
+          {onRecover && ledger.unspent.length > 0 && (
+            <div className="space-y-1">
+              <Button variant="outline" loading={recovering} onClick={() => void recover(ledger.unspent.map((u) => u.hash))}>Add any missing deposits to the vault</Button>
+              <p className="text-xs text-zinc-500">
+                If the vault's records lost a deposit (a server or board gone, no backup), this rebuilds it from the chain so the vault can spend it again.
+                Outputs the records already hold are left as they are.
+              </p>
+            </div>
+          )}
           {ledger.entries.map((e, i) => (
             <div key={i} className="flex items-center justify-between gap-3 text-sm">
               <span className="text-zinc-500">block {e.height} · {e.kind === "in" ? "in" : "out"} · {e.note}{e.verified ? "" : " (script not checked)"}</span>

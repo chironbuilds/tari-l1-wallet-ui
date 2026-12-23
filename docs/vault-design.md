@@ -539,6 +539,10 @@ Modes, chosen at creation: `private` (`a` stays with the members), `auditor` (a 
 - It is a new policy version. Existing vaults cannot adopt it.
 - Once the wallet is wired, every member must call `setAuditSecret` before a payment with change, or that payment cannot be approved.
 
+**Rebuilding lost deposit records.** A deposit can be spent only with its record (the output, its mask and its value). Because the audit key also recovers the mask, a member of an audited vault can rebuild records from the chain: the vault page reads the chain with the audit key, lists the vault outputs still unspent, and "Add any missing deposits to the vault" posts a record for each output no record names. Each output is fetched by hash and must hash back to it, is opened with the audit secret (which also checks the vault script), and passes the same check as every other record before it is posted. So a vault whose server or board is gone, with no recovery kit and no backup, does not lose audited deposits. Deposits that were not built for the audit key cannot be rebuilt this way.
+
+**Records are checked, not trusted.** Any member can write a deposit or a send record, so the wallet trusts neither on sight. A deposit record counts only if this vault can spend it (`vaultDepositValid`: the output carries the vault script and the mask opens its commitment to the stated value), and each chain output counts once however many records name it. A record saying a payment was sent counts only once this wallet sent it or saw one of its outputs on chain.
+
 ### 15.3 How this fits with the rest
 
 The two parts are independent. 15.1 needs only client code and can be built first. 15.2 changes the policy and the round. Both give an observer more than today and neither changes what the members can do, so neither is a safety change. Both are opt-in. The privacy statements in section 9 describe the default.

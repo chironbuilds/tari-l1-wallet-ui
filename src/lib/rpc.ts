@@ -651,6 +651,18 @@ export async function rpcSubmit(transactionJson: string): Promise<SubmitOutcome>
  * the output is spent (the node keeps spent outputs). `false` if the node has never seen it in a block.
  * Throws if the node could not answer, so a caller never reads a network error as "not mined".
  */
+/** An output's full JSON by its hash, as the node keeps it; null when the node has no such output. */
+export async function rpcFetchOutputJson(hashHex: string, signal?: AbortSignal): Promise<string | null> {
+  if (!/^[0-9a-f]{64}$/.test(hashHex)) throw new Error("invalid output hash");
+  const base = requireBase();
+  const r = await fetch(`${base}/fetch_utxo?${new URLSearchParams({ utxo: hashHex })}`, { signal });
+  if (r.status === 404) return null;
+  if (!r.ok) throw new Error(`rpc /fetch_utxo ${r.status}`);
+  const found = (await r.json().catch(() => null)) as { commitment?: unknown } | null;
+  if (!found || typeof found !== "object" || found.commitment === undefined) throw new Error("rpc /fetch_utxo answered without an output");
+  return JSON.stringify(found);
+}
+
 export async function rpcOutputOnChain(hashHex: string, signal?: AbortSignal): Promise<boolean> {
   if (!/^[0-9a-f]{64}$/.test(hashHex)) throw new Error("invalid output hash");
   const base = requireBase();

@@ -673,6 +673,63 @@ async function gatePin() {
   check("gates: a round saved over other gates refuses to sign and posts nothing", /will not sign it again/.test(bad.err?.message ?? "") && !bad.partialPosted && bad.v?.phase !== "published", `${bad.err?.message} ${bad.partialPosted}`);
 }
 
+// Deposits whose records were lost, rebuilt from the chain with the audit key, and spendable again.
+async function recoveredDeposits() {
+  const g = await formGroup(2, 3, undefined, true);
+  const funder = new wasm.WasmWallet("esmeralda");
+  const rcp = new wasm.WasmWallet("esmeralda");
+  const [a, evil, b] = g.members;
+  const H = (json) => wasm.vaultOutputHash("esmeralda", json);
+  const rounds = new Map();
+  const ctx = (mem) => {
+    if (!rounds.has(mem.slot)) { const m = new Map(); rounds.set(mem.slot, { load: async (sid) => (m.has(sid) ? JSON.parse(m.get(sid)) : null), save: async (sid, r) => void m.set(sid, JSON.stringify(r)), remove: async (sid) => void m.delete(sid) }); }
+    return { ...ctxFor(g, mem, 2, 3), rounds: rounds.get(mem.slot) };
+  };
+  // The "chain": outputs by hash. Deposit 1 never got a record; deposit 2 has one; one output belongs to another vault.
+  const chain = new Map();
+  const lost = JSON.parse(funder.createVaultInput(g.setup.record, 4_000_000n));
+  const kept = JSON.parse(funder.createVaultInput(g.setup.record, 1_000_000n));
+  const lost2 = JSON.parse(funder.createVaultInput(g.setup.record, 2_000_000n));
+  const g2 = await formGroup(2, 3, undefined, true);
+  const foreign = JSON.parse(funder.createVaultInput(g2.setup.record, 7_000_000n));
+  for (const x of [lost, kept, lost2, foreign]) chain.set(H(x.outputJson), x.outputJson);
+  await flow.postDeposit(a.relay, a.token, { outputJson: kept.outputJson, inputMaskHex: kept.inputMaskHex, valueMicro: "1000000", fundedAt: Date.now() });
+  // Another member took the id the second lost output would get, with junk.
+  await evil.relay.put(`dep/${H(lost2.outputJson).slice(0, 16)}`, evil.token, { junk: true });
+  const fetchOutput = async (h) => chain.get(h) ?? null;
+  const hashes = [...chain.keys()];
+  const added = await flow.recoverFromChain(ctx(b), hashes, fetchOutput);
+  const book = await flow.readBook(ctx(a));
+  const total = flow.unusedDeposits(book, () => true).reduce((x, y) => x + BigInt(y.valueMicro), 0n);
+  check("recover: the outputs missing from the records are added, nothing else", added.length === 2 && total === 7_000_000n && book.deposits.length === 3, `${added.length} added, ${total}`);
+  check("recover: a recovered record carries the right mask and value", added.every((d) => flow.depositValid(wasm, g.setup.record, d)) && added.some((d) => d.inputMaskHex === lost.inputMaskHex && d.valueMicro === "4000000"));
+  check("recover: an id another member took is not a dead end", added.some((d) => d.outputJson === lost2.outputJson && d.id === H(lost2.outputJson).slice(16, 32)));
+  check("recover: running it again adds nothing", (await flow.recoverFromChain(ctx(a), hashes, fetchOutput)).length === 0);
+  const swapped = await flow.recoverFromChain(ctx(a), [H(foreign.outputJson)], async () => lost.outputJson);
+  check("recover: an output whose JSON does not hash to what was asked is skipped, as is another vault's", swapped.length === 0 && (await flow.recoverFromChain(ctx(a), [H(foreign.outputJson)], fetchOutput)).length === 0);
+  const plain = await formGroup(2, 3);
+  await expectThrow("recover: a vault without an audit key cannot read its deposits from the chain", () => flow.recoverFromChain(ctxFor(plain, plain.members[0], 2, 3), hashes, fetchOutput));
+  // A real output as the node returns it (scripts/fixtures): it parses in the functions recovery uses, has the
+  // same shape as the wasm's own output JSON, and, not being the vault's, is not added.
+  const fixture = JSON.parse(fs.readFileSync(path.join(path.dirname(fileURLToPath(import.meta.url)), "fixtures", "esmeralda-output-node.json"), "utf8"));
+  const nodeJson = JSON.stringify(fixture.output);
+  const shape = (o) => JSON.stringify(Object.keys(o).sort()) + typeof o.commitment + typeof o.script;
+  check("recover: the node's output JSON hashes to the hash the chain knows it by", H(nodeJson) === fixture.hash);
+  check("recover: the node's output JSON has the same shape as the wasm's", shape(fixture.output) === shape(JSON.parse(lost.outputJson)), `${shape(fixture.output)} vs ${shape(JSON.parse(lost.outputJson))}`);
+  check("recover: the node's output JSON opens with the audit key (as not this vault's) without a parse error", wasm.vaultAuditOpen(g.setup.record, g.audit.secretHex, nodeJson) === "null");
+  check("recover: a node output that is not the vault's is not added", (await flow.recoverFromChain(ctx(a), [fixture.hash], async () => nodeJson)).length === 0);
+  // The recovered deposit pays like any other.
+  const dep = added.find((d) => d.outputJson === lost.outputJson);
+  const { pid } = await flow.createPaymentRequest(ctx(a), { deposit: dep, recipient: rcp.getAddress().toBase58(), amountMicro: 1_500_000n, feeMicro: 1000n });
+  await flow.joinPayment(ctx(a), pid);
+  await new Promise((r) => setTimeout(r, 5));
+  await flow.joinPayment(ctx(b), pid);
+  let v;
+  for (let r = 0; r < 12 && v?.phase !== "published"; r++) for (const mem of [b, a]) ({ view: v } = await flow.continuePayment(ctx(mem), pid));
+  check("recover: a recovered deposit is spent by a payment like any other", v?.phase === "published" && !!v.finalTx, v?.phase);
+  if (v?.finalTx) wasm.WasmVaultAssembler.validateFinal(g.setup.record, v.finalTx, 10n);
+}
+
 async function refusedSends() {
   const g = await formGroup(2, 3);
   const funder = new wasm.WasmWallet("esmeralda");
@@ -920,6 +977,7 @@ try {
   await forgedSendReports();
   await forgedSessions();
   await gatePin();
+  await recoveredDeposits();
   await asyncPayment(false);
   await asyncPayment(true);
   await runSweep(2, 3, [0, 2], "2-of-3");
@@ -1361,6 +1419,7 @@ try {
       check("audit ledger: the payment shows as outgoing (payment + fee)", outE.length === 1 && outE[0].valueMicro === 2_001_000n && outE[0].height === 120, outE.map((e) => String(e.valueMicro)).join(","));
       check("audit ledger: the remaining balance is the change", st.balanceMicro === 2_999_000n && st.unspentCount === 1, String(st.balanceMicro));
       check("audit ledger: the recipient's output is not counted", st.entries.length === 2);
+      check("audit ledger: the unspent output is listed with its hash, amount and block", st.unspent.length === 1 && st.unspent[0].hash === "h-chg" && st.unspent[0].valueMicro === 2_999_000n && st.unspent[0].height === 120, JSON.stringify(st.unspent, (k, v) => typeof v === "bigint" ? String(v) : v));
     }
     // a member whose signer lacks the audit secret refuses a payment with change
     const g2 = await formGroup(2, 3, undefined, true);
