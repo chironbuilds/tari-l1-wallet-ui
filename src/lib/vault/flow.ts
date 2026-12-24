@@ -969,7 +969,8 @@ async function advanceLocked(ctx: VaultCtx, sid: string, opts: AdvanceOptions): 
  * are new and unique to it (fresh masks), so if one of them is on chain the payment went through. They
  * are read from the final transaction itself: the proposal's copy of an output lacks its finished
  * metadata signature, which is part of the hash a block records. Otherwise a spent deposit was spent by
- * something else, and an ORPHAN deposit is either not mined yet or spent.
+ * something else, and an ORPHAN deposit is either not mined yet or spent. (A deposit whose funding is
+ * still in the node's mempool is not refused: the node chains the payment on it, as seen on LocalNet.)
  * Any doubt (no node, a node error, an unreadable transaction) leaves the refusal as it was.
  */
 async function whyRefused(ctx: VaultCtx, view: SweepView, dep: Deposit, result: string): Promise<Partial<SendRecord>> {

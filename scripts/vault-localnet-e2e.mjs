@@ -282,6 +282,88 @@ try {
   check("lost: the member's send is refused by the node, read from the chain as already mined, and shown as sent", v4?.phase === "published" && v4?.published?.accepted === true, `${v4?.phase} ${JSON.stringify(v4?.published)}`);
   const got4 = await scanFor(rcp, t + 1, await tip());
   check("lost: the recipient has that payment", got4.length === 1 && got4[0].handle.valueMicro === 1_000_000n);
+
+  // A deposit funded from one of the funder's other coins, recorded but not yet in a block. With `send: false` the
+  // funding is built and recorded but not given to the node (returned for later), as when it never went through.
+  const fundFrom = async (c, value, { send = true } = {}) => {
+    const fb = new wasm.WasmVaultFundingBuilder(funder, setup.record);
+    fb.addInput(c.handle);
+    fb.withAuditSecret(audit.secretHex);
+    fb.withAmount(value);
+    fb.withFee(fundFee);
+    const x = JSON.parse(fb.build());
+    if (send) {
+      const o = await R.rpcSubmit(x.transactionJson);
+      if (!o.accepted) throw new Error(`funding refused: ${o.result}`);
+    }
+    const d = await flow.postDeposit(a.relay, a.token, { outputJson: x.outputJson, inputMaskHex: x.inputMaskHex, valueMicro: value.toString(), fundedAt: Date.now() });
+    return { dep: d, fundingTx: x.transactionJson };
+  };
+  const runPayment = async (pid, until, rounds = 16) => {
+    let v = null;
+    for (let r = 0; r < rounds && !until(v); r++) for (const mem of [b, a]) { ({ view: v } = await flow.continuePayment(visit(mem), pid)); if (until(v)) break; }
+    return v;
+  };
+  const payFrom = async (d, amount, f = fee1) => {
+    const p = await flow.createPaymentRequest(visit(a), { deposit: d, recipient: addressOf(rcp), amountMicro: amount, feeMicro: f });
+    await flow.joinPayment(visit(a), p.pid);
+    await flow.joinPayment(visit(b), p.pid);
+    return p.pid;
+  };
+
+  // 11. A deposit whose funding the node has never seen (not mined, not in its mempool): the node refuses the payment,
+  // the wallet reads the chain and records "not mined" (not "spent") and holds off; once the funding is mined, the
+  // wallet sends the payment by itself.
+  const f5 = await fundFrom(coins[1], 2_000_000_000n, { send: false });
+  const pid5 = await payFrom(f5.dep, 500_000_000n);
+  const before5 = sends.length;
+  let v5 = await runPayment(pid5, (v) => !!v?.refused || v?.phase === "published");
+  console.log(`    node's answer to a payment from a deposit it never saw funded: ${sends.slice(before5).join(",") || "(none)"}`);
+  check("unfunded: the node refuses it, and the wallet records the deposit as not mined, not spent", v5?.phase === "ready" && v5?.refused?.depositNotMined === true && !v5?.refused?.depositSpent, `${v5?.phase} ${JSON.stringify(v5?.refused)}`);
+  // Past the minute that automatic sending always waits after a send, so only the "not mined" hold-off is left.
+  console.log("    waiting 61 s (automatic sending waits a minute after the last send)");
+  await new Promise((r) => setTimeout(r, 61_000));
+  const n5 = sends.length;
+  await runPayment(pid5, () => false, 2);
+  check("unfunded: while the deposit is not in a block, no member sends it again by itself", sends.length === n5, `${sends.length - n5} more sends`);
+  const late = await R.rpcSubmit(f5.fundingTx);
+  t = await tip();
+  mine(1, addressOf(new wasm.WasmWallet(NET)));
+  await waitTip(t + 1);
+  console.log("    funding sent late and mined");
+  v5 = await runPayment(pid5, (v) => v?.phase === "published");
+  check("unfunded: once the funding is mined, the wallet sends the payment by itself and the node accepts it", late.accepted && v5?.phase === "published" && /ACCEPTED/.test(sends.slice(n5).join(",")), `${late.result} ${v5?.phase} ${sends.slice(n5).join(",")}`);
+  t = await tip();
+  mine(1, addressOf(new wasm.WasmWallet(NET)));
+  await waitTip(t + 1);
+  const got5 = await scanFor(rcp, t + 1, await tip());
+  check("unfunded: the recipient has the payment", got5.some((g) => g.handle.valueMicro === 500_000_000n), got5.map((g) => String(g.handle.valueMicro)).join(","));
+
+  // 12. Before a block: the node takes a payment chained on a funding still in its mempool (the wallet's screen still
+  // makes a payment wait for the block, since such a payment stands or falls with its funding). Then the whole of
+  // that payment's change, less the fee, is paid out: one input, one output, nothing left in the vault.
+  const { dep: dep6 } = await fundFrom(coins[2], 1_000_000_000n);
+  const pidChained = await payFrom(dep6, 100_000_000n);
+  const vc = await runPayment(pidChained, (v) => v?.phase === "published" || !!v?.refused);
+  check("chained: the node accepts a payment from a deposit whose funding is still in its mempool", vc?.phase === "published", `${vc?.phase} ${sends.at(-1)}`);
+  t = await tip();
+  mine(1, addressOf(new wasm.WasmWallet(NET)));
+  await waitTip(t + 1);
+  const gotC = await scanFor(rcp, t + 1, await tip());
+  check("chained: funding and payment are mined in the same block; the recipient has it", gotC.some((g) => g.handle.valueMicro === 100_000_000n) && (await flow.depositMined(visit(a), dep6)) === true);
+  const chg6 = (await flow.readBook(visit(a))).deposits.find((d) => d.id === `chg-${pidChained}`);
+  const fee6 = fee(1, 1, 3, 2);
+  const all = chg6 ? BigInt(chg6.valueMicro) - fee6 : 0n;
+  const pid6 = chg6 ? await payFrom(chg6, all, fee6) : null;
+  const v6 = pid6 ? await runPayment(pid6, (v) => v?.phase === "published") : null;
+  const tx6 = v6?.finalTx ? JSON.parse(v6.finalTx) : null;
+  check("all: the whole change is paid out, one input and one output, accepted by the node", v6?.phase === "published" && tx6?.body.inputs.length === 1 && tx6?.body.outputs.length === 1, `${v6?.phase} ${sends.at(-1)}`);
+  t = await tip();
+  mine(1, addressOf(new wasm.WasmWallet(NET)));
+  await waitTip(t + 1);
+  const got6 = await scanFor(rcp, t + 1, await tip());
+  check("all: the recipient has the change less the fee", got6.length === 1 && got6[0].handle.valueMicro === all);
+  check("all: no change deposit appears for it", !(await flow.readBook(visit(a))).deposits.some((d) => d.id === `chg-${pid6}`));
 } finally {
   server.close();
 }

@@ -478,8 +478,10 @@ function NewPayment({ entry, deposits, onCancel, onCreated }: { entry: Unlocked;
   const [feeText, setFeeText] = useState(() => formatMicro(vaultFee(1, 2, ctx.n, ctx.m)));
   const [busy, setBusy] = useState(false);
   const dep = deposits.find((d) => d.id === depId);
-  // Whether the chosen deposit is in a block yet: a payment from one that is not would be signed by
-  // every approver and then refused. null while checking or when the node cannot say.
+  // Whether the chosen deposit is in a block yet. A node takes a payment chained on a funding transaction still in
+  // its mempool (tested on LocalNet), but such a payment stands or falls with that funding, and a node that never
+  // saw the funding refuses it after every approver has signed; so a payment waits for the block. null while
+  // checking or when the node cannot say.
   const [mined, setMined] = useState<{ id: string; ok: boolean | null } | null>(null);
   // Keyed by id: the deposit list is re-read every few seconds and must not restart the check.
   const depOutput = dep?.outputJson;
@@ -533,7 +535,7 @@ function NewPayment({ entry, deposits, onCancel, onCreated }: { entry: Unlocked;
         </select>
       </Field>
       {minedNow === undefined && dep && <p className="text-xs text-zinc-500">Checking that this deposit is on chain…</p>}
-      {minedNow === false && <Note tone="danger">This deposit is not in a block yet. A payment from it would be refused. If it was added in the last few minutes, wait until it is mined (about 2 minutes on Esmeralda). If it is older, its funding transaction did not go through.</Note>}
+      {minedNow === false && <Note tone="danger">This deposit is not in a block yet. Wait until it is mined before paying from it (about 2 minutes on Esmeralda): until then a payment could only go through together with its funding transaction, or not at all. If it was added more than a few minutes ago, its funding transaction did not go through.</Note>}
       {minedNow === null && <Note tone="warn">Could not check with the network that this deposit is on chain. You can still create the payment.</Note>}
       <Field label="Pay to (address)" hint={recipient && !addressOk ? "Use a full wallet address on the same network as the vault." : undefined}>
         <TextInput mono value={recipient} onChange={(e) => setRecipient(e.target.value)} placeholder="Paste the recipient's address" error={!!recipient && !addressOk} />
