@@ -38,6 +38,9 @@ const flow = await imp("flow"), { VaultRelay, createRelayVault } = await imp("re
 const R = await imp("rpc"), S = await imp("scanner"), D = await imp("dkg");
 // VAULT_KIND=threshold: the vault key comes from the distributed key generation (docs section 18).
 const THRESHOLD = process.env.VAULT_KIND === "threshold";
+// VAULT_M / VAULT_N: the vault's size (default 2 of 3).
+const VM = Number(process.env.VAULT_M ?? 2), VN = Number(process.env.VAULT_N ?? 3);
+if (!Number.isInteger(VM) || !Number.isInteger(VN) || VM < 2 || VM > VN || VN > 12) throw new Error("bad VAULT_M / VAULT_N");
 const wasm = createRequire(import.meta.url)(path.resolve(process.env.WASM_NODE_PKG));
 R.setRpcBase(HTTP);
 
@@ -93,11 +96,11 @@ try {
   console.log(`coinbase matures at ${maturity}; tip ${await tip()}`);
 
   // 2. An audited 2-of-3 vault, members are fresh wallets.
-  const wallets = [0, 1, 2].map(() => new wasm.WasmWallet(NET));
+  const wallets = Array.from({ length: VN }, () => new wasm.WasmWallet(NET));
   const addresses = wallets.map(addressOf);
-  const vid = await createRelayVault(base, { m: 2, n: 3, network: NET, addresses, audit: true, ...(THRESHOLD ? { threshold: true } : {}) });
+  const vid = await createRelayVault(base, { m: VM, n: VN, network: NET, addresses, audit: true, ...(THRESHOLD ? { threshold: true } : {}) });
   const members = [];
-  for (let slot = 0; slot < 3; slot++) {
+  for (let slot = 0; slot < VN; slot++) {
     const token = await M.claimMySlot(base, vid, slot, wallets[slot]);
     members.push({ slot, wallet: wallets[slot], token, signer: THRESHOLD ? null : wasm.WasmVaultSigner.fromWallet(wallets[slot], vid), relay: new VaultRelay(base, vid, null) });
   }
@@ -108,9 +111,9 @@ try {
   let setup;
   if (THRESHOLD) {
     for (const mem of members) {
-      mem.dkg = new wasm.WasmDkg(NET, mem.slot + 1, 3, 2);
+      mem.dkg = new wasm.WasmDkg(NET, mem.slot + 1, VN, VM);
       mem.share = { current: null };
-      mem.params = { wasm, wallet: mem.wallet, relay: mem.relay, token: mem.token, vid, network: NET, m: 2, n: 3, slot: mem.slot, addresses, label: `member${mem.slot}`, auditPublicHex: audit.publicHex };
+      mem.params = { wasm, wallet: mem.wallet, relay: mem.relay, token: mem.token, vid, network: NET, m: VM, n: VN, slot: mem.slot, addresses, label: `member${mem.slot}`, auditPublicHex: audit.publicHex };
     }
     for (let round = 0; round < 12; round++) {
       const st = [];
@@ -118,14 +121,14 @@ try {
       if (st.every((x) => x.stage === "done")) break;
     }
     for (const mem of members) mem.signer = mem.share.current;
-    setup = await D.readThresholdSetup({ wasm, relay: members[0].relay, vid, network: NET, m: 2, n: 3, addresses, auditPublicHex: audit.publicHex });
+    setup = await D.readThresholdSetup({ wasm, relay: members[0].relay, vid, network: NET, m: VM, n: VN, addresses, auditPublicHex: audit.publicHex });
   } else {
     for (const mem of members) await flow.postMyPub(mem.relay, mem.token, mem.slot, mem.signer, `member${mem.slot}`, M.sign(mem.wallet, "bind", M.bindMessage(vid, mem.slot, mem.signer.publicKeyHex)));
-    const preview = await flow.readSetup(wasm, members[0].relay, 2, 3, NET, addresses, audit.publicHex);
-    for (const mem of members) await flow.postMyProof(mem.relay, mem.token, mem.slot, mem.signer, preview, 2, audit.publicHex);
-    setup = await flow.readSetup(wasm, members[0].relay, 2, 3, NET, addresses, audit.publicHex);
+    const preview = await flow.readSetup(wasm, members[0].relay, VM, VN, NET, addresses, audit.publicHex);
+    for (const mem of members) await flow.postMyProof(mem.relay, mem.token, mem.slot, mem.signer, preview, VM, audit.publicHex);
+    setup = await flow.readSetup(wasm, members[0].relay, VM, VN, NET, addresses, audit.publicHex);
   }
-  check(`vault: the 2-of-3 audited ${THRESHOLD ? "threshold" : "multisig"} policy is complete`, !!setup.record && members.every((m) => m.signer));
+  check(`vault: the ${VM}-of-${VN} audited ${THRESHOLD ? "threshold" : "multisig"} policy is complete`, !!setup.record && members.every((m) => m.signer));
   for (const mem of members) mem.myIndex = flow.bindSigner(mem.signer, setup, audit.secretHex);
 
   const stores = new Map();
@@ -142,7 +145,7 @@ try {
     flow.bindSigner(signer, setup, audit.secretHex);
     if (!spent.has(mem.slot)) { spent.set(mem.slot, setOf()); confirmed.set(mem.slot, setOf()); }
     return {
-      wasm, relay: mem.relay, vid, network: NET, m: 2, n: 3, slot: mem.slot, token: mem.token, signer, setup, myIndex: mem.myIndex, audit,
+      wasm, relay: mem.relay, vid, network: NET, m: VM, n: VN, slot: mem.slot, token: mem.token, signer, setup, myIndex: mem.myIndex, audit,
       rounds: storeOf(mem.slot), spent: spent.get(mem.slot), confirmed: confirmed.get(mem.slot),
       tipHeight: tip, onChain: (h) => R.rpcOutputOnChain(h),
       submit: async (tx) => { const o = await R.rpcSubmit(tx); sends.push(o.result); return { accepted: o.accepted, result: o.result }; },
@@ -152,7 +155,7 @@ try {
   // 3. Funding, with the wallet's own builder, coins and node submit.
   const coin = coins.sort((a, b) => Number(b.handle.valueMicro - a.handle.valueMicro))[0];
   const depositValue = coin.handle.valueMicro / 2n;
-  const fundFee = fee(1, 3, 3, 2);
+  const fundFee = fee(1, 3, VN, VM);
   const builder = new wasm.WasmVaultFundingBuilder(funder, setup.record);
   builder.addInput(coin.handle);
   builder.withAuditSecret(audit.secretHex);
@@ -161,7 +164,10 @@ try {
   const built = JSON.parse(builder.build());
   const fundOut = await R.rpcSubmit(built.transactionJson);
   check("fund: the node accepts the funding transaction", fundOut.accepted, fundOut.result);
-  const a = members[0], b = members[2];
+  const a = members[0], b = members[VN - 1];
+  // Q signs most payments (first VM members, a among them); Q2 (last VM, b among them) signs the second.
+  const Q = members.slice(0, VM), Q2 = members.slice(VN - VM), QR = [...Q].reverse();
+  const joinAll = async (q, pid) => { for (const mem of q) await flow.joinPayment(visit(mem), pid); };
   const dep = await flow.postDeposit(a.relay, a.token, { outputJson: built.outputJson, inputMaskHex: built.inputMaskHex, valueMicro: depositValue.toString(), fundedAt: Date.now() });
   check("fund: before a block, the deposit reads as not mined", (await flow.depositMined(visit(a), dep)) === false);
   let t = await tip();
@@ -173,7 +179,7 @@ try {
 
   // 4. A payment by two members who are never online together, with the recipient's receipt.
   const rcp = new wasm.WasmWallet(NET);
-  const pay1 = depositValue / 3n, fee1 = fee(1, 2, 3, 2);
+  const pay1 = depositValue / 3n, fee1 = fee(1, 2, VN, VM);
   const { pid, link } = await flow.createPaymentRequest(visit(a), { deposit: dep, recipient: addressOf(rcp), amountMicro: pay1, feeMicro: fee1, requireReceipt: true });
   const relayR = new VaultRelay(base, vid, await C.importSecretKey(link.receiptKey));
   const confirmRecipient = async () => {
@@ -181,12 +187,11 @@ try {
     if (request && !done) await flow.confirmPayment(relayR, link, request, (w, x, y, z) => rcp.confirmVaultRecipient(w, x, y, z));
     return !!request;
   };
-  await flow.joinPayment(visit(a), pid);
-  await flow.joinPayment(visit(b), pid);
+  await joinAll(Q, pid);
   let view = null, receipt = false;
   for (let r = 0; r < 16 && view?.phase !== "published"; r++) {
     if (!receipt) receipt = await confirmRecipient();
-    for (const mem of [b, a]) { ({ view } = await flow.continuePayment(visit(mem), pid)); if (view?.phase === "published") break; }
+    for (const mem of QR) { ({ view } = await flow.continuePayment(visit(mem), pid)); if (view?.phase === "published") break; }
   }
   check("pay: the payment is published through the node", view?.phase === "published", `${view?.phase} sends=${JSON.stringify(sends)}`);
   t = await tip();
@@ -203,12 +208,11 @@ try {
   check("change: it is in a block", !!change && (await flow.depositMined(visit(a), change)) === true);
   const free = flow.unusedDeposits(book, (p) => p.phase !== "cancelled");
   check("change: the paid deposit is no longer offered, the change is", free.length === 1 && free[0].id === change.id, free.map((d) => d.id).join(","));
-  const pay2 = expectChange / 2n, fee2 = fee(1, 2, 3, 2);
+  const pay2 = expectChange / 2n, fee2 = fee(1, 2, VN, VM);
   const p2 = await flow.createPaymentRequest(visit(b), { deposit: change, recipient: addressOf(rcp), amountMicro: pay2, feeMicro: fee2 });
-  await flow.joinPayment(visit(b), p2.pid);
-  await flow.joinPayment(visit(members[1]), p2.pid);
+  await joinAll(Q2, p2.pid);
   let v2 = null;
-  for (let r = 0; r < 16 && v2?.phase !== "published"; r++) for (const mem of [members[1], b]) { ({ view: v2 } = await flow.continuePayment(visit(mem), p2.pid)); if (v2?.phase === "published") break; }
+  for (let r = 0; r < 16 && v2?.phase !== "published"; r++) for (const mem of Q2) { ({ view: v2 } = await flow.continuePayment(visit(mem), p2.pid)); if (v2?.phase === "published") break; }
   check("change: a second payment from the change is published (other quorum, no receipt)", v2?.phase === "published", v2?.phase);
   t = await tip();
   mine(1, addressOf(new wasm.WasmWallet(NET)));
@@ -249,12 +253,11 @@ try {
   // 9. A payment signed from the deposit that was already spent: the node refuses it, and the wallet reads the chain
   // and concludes the deposit was spent by something else (not "not mined", not a failure to retry for ever).
   const p3 = await flow.createPaymentRequest(visit(a), { deposit: dep, recipient: addressOf(rcp), amountMicro: pay1, feeMicro: fee1 });
-  await flow.joinPayment(visit(a), p3.pid);
-  await flow.joinPayment(visit(b), p3.pid);
+  await joinAll(Q, p3.pid);
   let v3 = null;
   const before3 = sends.length;
-  for (let r = 0; r < 16 && !v3?.refused; r++) for (const mem of [b, a]) { ({ view: v3 } = await flow.continuePayment(visit(mem), p3.pid)); if (v3?.refused) break; }
-  const sender3 = [a, b].find((m) => spent.get(m.slot).has(dep.id));
+  for (let r = 0; r < 16 && !v3?.refused; r++) for (const mem of QR) { ({ view: v3 } = await flow.continuePayment(visit(mem), p3.pid)); if (v3?.refused) break; }
+  const sender3 = Q.find((m) => spent.get(m.slot).has(dep.id));
   console.log(`    node's answer to a send from a spent deposit: ${sends.slice(before3).join(",")}`);
   check("spent: the node refuses a payment from the already spent deposit", sends.length > before3 && !/ACCEPTED/.test(sends.slice(before3).join(",")), sends.slice(before3).join(","));
   check("spent: the wallet concludes from the chain that the deposit was spent by something else", v3?.phase === "ready" && v3?.refused?.depositSpent === true && !v3?.refused?.depositNotMined, JSON.stringify(v3?.refused));
@@ -264,11 +267,10 @@ try {
   // gets a refusal from the node, finds the payment's outputs on chain, and records it as sent.
   const lastDep = flow.unusedDeposits(await flow.readBook(visit(a)), (p) => p.phase !== "cancelled").find((d) => d.id.startsWith("chg-"));
   const p4 = await flow.createPaymentRequest(visit(a), { deposit: lastDep, recipient: addressOf(rcp), amountMicro: 1_000_000n, feeMicro: fee1 });
-  await flow.joinPayment(visit(a), p4.pid);
-  await flow.joinPayment(visit(b), p4.pid);
+  await joinAll(Q, p4.pid);
   let lost = null;
   const quiet = (mem) => ({ ...visit(mem), submit: async (tx) => { lost = tx; throw new Error("connection lost before the answer"); } });
-  for (let r = 0; r < 16 && !lost; r++) for (const mem of [b, a]) { try { await flow.continuePayment(quiet(mem), p4.pid); } catch { /* the lost send */ } if (lost) break; }
+  for (let r = 0; r < 16 && !lost; r++) for (const mem of QR) { try { await flow.continuePayment(quiet(mem), p4.pid); } catch { /* the lost send */ } if (lost) break; }
   const direct = lost ? await R.rpcSubmit(lost) : null;
   check("lost: the finished transaction reached the node with no record on the relay", direct?.accepted === true, direct?.result);
   t = await tip();
@@ -301,13 +303,12 @@ try {
   };
   const runPayment = async (pid, until, rounds = 16) => {
     let v = null;
-    for (let r = 0; r < rounds && !until(v); r++) for (const mem of [b, a]) { ({ view: v } = await flow.continuePayment(visit(mem), pid)); if (until(v)) break; }
+    for (let r = 0; r < rounds && !until(v); r++) for (const mem of QR) { ({ view: v } = await flow.continuePayment(visit(mem), pid)); if (until(v)) break; }
     return v;
   };
   const payFrom = async (d, amount, f = fee1) => {
     const p = await flow.createPaymentRequest(visit(a), { deposit: d, recipient: addressOf(rcp), amountMicro: amount, feeMicro: f });
-    await flow.joinPayment(visit(a), p.pid);
-    await flow.joinPayment(visit(b), p.pid);
+    await joinAll(Q, p.pid);
     return p.pid;
   };
 
@@ -352,7 +353,7 @@ try {
   const gotC = await scanFor(rcp, t + 1, await tip());
   check("chained: funding and payment are mined in the same block; the recipient has it", gotC.some((g) => g.handle.valueMicro === 100_000_000n) && (await flow.depositMined(visit(a), dep6)) === true);
   const chg6 = (await flow.readBook(visit(a))).deposits.find((d) => d.id === `chg-${pidChained}`);
-  const fee6 = fee(1, 1, 3, 2);
+  const fee6 = fee(1, 1, VN, VM);
   const all = chg6 ? BigInt(chg6.valueMicro) - fee6 : 0n;
   const pid6 = chg6 ? await payFrom(chg6, all, fee6) : null;
   const v6 = pid6 ? await runPayment(pid6, (v) => v?.phase === "published") : null;
