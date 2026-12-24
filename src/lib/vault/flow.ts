@@ -474,6 +474,14 @@ function cancelledBy(items: Record<string, unknown>, sid: string, allowed: Set<n
 // unconfirmed report was last checked against the chain, so open pages do not ask the node on every read.
 const sentHere = new Set<string>();
 const lastSentCheck = new Map<string, number>();
+// Per confirmed-sent store (one per browser and vault), so the throttle belongs to the browser that keeps it.
+const lastSentCheckBy = new WeakMap<object, Map<string, number>>();
+function sentChecks(ctx: VaultCtx): Map<string, number> {
+  if (!ctx.confirmed) return lastSentCheck;
+  let m = lastSentCheckBy.get(ctx.confirmed);
+  if (!m) lastSentCheckBy.set(ctx.confirmed, (m = new Map()));
+  return m;
+}
 // When this page first read each send record. A record's time is the earlier of this and the writer's `at`: the
 // writer can make it earlier, never later, so a time in the future cannot hold back automatic sending.
 const firstSeen = new Map<string, number>();
@@ -580,8 +588,9 @@ export async function readSweep(ctx: VaultCtx, sid: string): Promise<SweepView |
   if (finalTx && published?.accepted) {
     sent = !ctx.onChain || knownSent(ctx, sid);
     const key = `${ctx.vid}/${sid}`;
-    if (!sent && Date.now() - (lastSentCheck.get(key) ?? 0) >= SENT_CHECK_MS) {
-      lastSentCheck.set(key, Date.now());
+    const checks = sentChecks(ctx);
+    if (!sent && Date.now() - (checks.get(key) ?? 0) >= SENT_CHECK_MS) {
+      checks.set(key, Date.now());
       if ((await finalOnChain(ctx, finalTx)) === true) {
         markSent(ctx, sid);
         sent = true;
@@ -660,7 +669,11 @@ export async function resolveDeposit(ctx: VaultCtx, depositId: string): Promise<
   if (derived) return derived;
   // The payment's records are gone (relay data lost, a new board): a backup restore puts the change back as
   // an ordinary deposit record. Like any deposit record it is checked against the chain when spent.
-  return stored();
+  const kept = await stored();
+  if (!kept && parent?.phase === "ready" && parent.published?.accepted) {
+    throw new Error("this payment spends the change of an earlier payment that this wallet has not yet seen in a block; it carries on once that payment is mined");
+  }
+  return kept;
 }
 
 /** The change of a payment as a new vault deposit; only once that payment was accepted by the network. */

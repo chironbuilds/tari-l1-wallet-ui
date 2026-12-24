@@ -353,7 +353,7 @@ What we did not do, or have not checked:
 ## 11. Not done, in rough order of importance
 
 1. Direct vault-to-vault migration, so retiring a member is one payment and not a payment out plus a deposit. Also: restart without the requester's click when a signer stalls, and a rate limit on requests per member (section 9, "Obstruction by one member").
-2. Bind the member list into the vault id (see section 9). Opt-in public history: the address binding (15.1) is client code only; the audit key (15.2) is built, deposit records are checked against the vault (`vaultDepositValid`, section 9), and it still needs a live test with a funded deposit.
+2. Bind the member list into the vault id (see section 9). Opt-in public history: the address binding (15.1) is client code only; the audit key (15.2) is built, deposit records are checked against the vault (`vaultDepositValid`, section 9), and it has been run with funded deposits on a LocalNet node (section 12); not yet on Esmeralda.
 3. ~~Check that the deposit is confirmed before publishing a payment, and report it clearly.~~ Built (section 4, "Checking deposits against the chain"). Still open: a cheap check that a deposit is unspent before signing; the node has no such query, so a spent deposit is found when the send is refused.
 4. ~~Keep local copies of deposit records and add a way to re-seed a new relay, so losing the relay cannot strand members.~~ Built: the recovery kit and the backup file (section 17), moving to another mailbox (19.6), and rebuilding audited deposits from the chain (15.2).
 5. A review of: the plain-sum aggregation argument (3.2), the constant-message gate signatures (3.3), the wrap KDF input (5.3), and the three new primitives in `wallet.rs`.
@@ -368,7 +368,17 @@ Rust: 111 unit tests in `tari_l1_wasm` pass, among them `vaultDepositValid` agai
 
 Relay: 22 unit tests covering the vault and byte caps, the memory cache, the client address taken only from `X-Client-IP` on loopback, claims (wrong signer, takeover, replay across vault, slot and purpose), write-once, slot scoping, receipt tokens, key grammar, limits and expiry, a cancel key without a slot, and the arrival time returned with the item list.
 
-End to end, `scripts/vault-e2e.mjs`, against a real relay process and the real wasm: 2-of-3, 3-of-5 and 5-of-7 payments, each run through the consensus internal-consistency validator; a partial payment whose change is spent by a different pair; cancel; concurrent session creation; refusal of a payment that differs from its request; the membership attacks listed in section 9; and the obstruction attacks (cancel by a non-signer, a forged join time, a session with a chosen quorum, and a stalled signer followed by a restart that completes without them). Since the 2026-12-23 audit it also covers the false records of section 9 (forged, shadowing and copied deposit records; early, future-dated and unconfirmed send reports; sessions that change the receipt terms; a signer pinned to other gates) and rebuilding deposits from the chain, including spending a rebuilt one. 251 checks pass, and every check added for the audit was removed once to confirm that a test fails without it.
+End to end, `scripts/vault-e2e.mjs`, against a real relay process and the real wasm: 2-of-3, 3-of-5 and 5-of-7 payments, each run through the consensus internal-consistency validator; a partial payment whose change is spent by a different pair; cancel; concurrent session creation; refusal of a payment that differs from its request; the membership attacks listed in section 9; and the obstruction attacks (cancel by a non-signer, a forged join time, a session with a chosen quorum, and a stalled signer followed by a restart that completes without them). Since the 2026-12-23 audit it also covers the false records of section 9 (forged, shadowing and copied deposit records; early, future-dated and unconfirmed send reports; sessions that change the receipt terms; a signer pinned to other gates) and rebuilding deposits from the chain, including spending a rebuilt one. 255 checks pass, and every check added for the audit was removed once to confirm that a test fails without it.
+
+Funded, on a real node, `scripts/vault-localnet-e2e.mjs` (node and miner from `scripts/vault-localnet-node.sh`, stock Tari 6.3.0 on LocalNet), once for a multisig and once for a threshold vault, both 2-of-3 with an audit key. It uses the wallet's own code throughout: the scanner and full-output fetch for the funder's mined coins, the funding builder, the payment flow and the node calls of `rpc.ts`. What it shows, 26 checks per kind:
+
+- the node accepts the audited funding transaction, and the deposit reads as not mined before a block and mined after;
+- two members who are never online together pay a recipient (with the recipient's receipt); the node accepts the payment, and the recipient's wallet finds it in the next block for the amount asked;
+- the change comes back as a deposit for the exact remainder, is mined, and pays a second payment by the other pair of members;
+- sending a mined payment again is refused (`ALREADY_MINED`); a payment signed from the deposit already spent is refused (`DOUBLE_SPEND`), and the wallet concludes from the chain that the deposit was spent by something else and stops sending it; a payment that reached the node with no record on the relay is refused when sent again and recorded as sent, because its outputs are on chain;
+- the audit scan over the real blocks reads the deposit, each payment with its fee, the balance left and the spends of the watched deposits, all with the vault script compared on the node's full outputs; recovery adds nothing to a vault whose records are whole, and the node's copy of the unspent output opens with the audit key to a valid deposit record.
+
+Removing the refusal reading, or the check that a payment's outputs are on chain, makes this test fail. The first run found one fault, now fixed: the "already on chain?" check was throttled per payment for the whole page, so in one process one member's early check (before the block) held the others back for 20 seconds; it is now throttled per browser store, and a payment that spends the change of a payment not yet seen in a block says so instead of "the deposit is missing".
 
 In a browser, with three throwaway wallets on separate origins and a local relay: creating a vault, automatic joining, enrolment, recovery after wiping browser storage, and the Ready screen; a threshold payment signed by approvers who were never online together, up to the fully signed transaction (the send was refused because the test deposit was never funded); moving a vault to the relay; a forged send report shown as a report, not as sent; and the chain scan with the audit key.
 
@@ -581,7 +591,7 @@ Findings:
 - **Redundant check (info).** In `audit_open` the commitment check after decryption is redundant, because the encrypted data is bound to the commitment, and no test can tell it apart. It is kept as defence in depth.
 - **Ledger limits (low).** Outgoing amounts include the fee and cannot be tied to one payment. A block is the unit, so two vault spends in one block are summed. Recipients are never shown.
 - **Tested:** the whole flow headlessly against a real relay and the real wasm (create an audit vault, derive the key, enrol, deposit, pay with change, finalise through the consensus validator, read the change, refuse without the secret), and the ledger on blocks built from those real outputs.
-- **Not tested:** the screens in a browser, the ledger against real blocks from a node (the scan call and the full-output script comparison are written but unrun, and the script encoding the node returns has not been compared with ours), a funding transaction with an audit policy accepted by a real node, and any outside review.
+- **Since tested:** the ledger against real blocks from a LocalNet node, with the script compared on the node's full outputs, and a funding transaction with an audit policy accepted by that node (section 12). The scan has also been run in a browser against Esmeralda on an unfunded vault. **Not tested:** a funded vault on Esmeralda, and any outside review.
 
 ## 16. Possible improvements to the multisig (research notes)
 
@@ -643,7 +653,7 @@ The same encrypted blob could be written to an Ootle contract under its seed-der
 
 In a vault with an audit key, every deposit's and change's blinding factor is readable with the audit key, so a member can rebuild lost deposit records from the chain alone (15.2). Built. For a vault without an audit key, deriving the blinding factors from the sealing key the same way would do the same; not built.
 
-## 18. The threshold vault option (built; run in a browser, not yet with a funded deposit)
+## 18. The threshold vault option (built; run in a browser, and funded on a LocalNet node)
 
 A second kind of vault, chosen when the vault is created: one group key shared by Shamir sharing, set up by a distributed key generation (DKG) that no one controls. The multisig vault of sections 3 to 5 stays as it is.
 
@@ -698,7 +708,7 @@ Not built or not tested:
 
 - **Naming a cheater in a failed setup** depends on the library: a bad share is named (`Invalid secret share (member N)`), but a member who simply never posts is only seen as missing, with no timeout built.
 - **Losing a share.** Without the saved browser copy and the backup file, that member is out of the vault. If fewer than m members still hold shares, the funds are unrecoverable. A threshold vault on an Ootle board can opt in at creation to shares that are rebuilt from the seed instead (19.5).
-- **Run in a browser** on Esmeralda: setup, and a payment signed by approvers who were never online at the same time, up to the fully signed transaction; the node refused it because the test deposit was never funded. **Not tested** with a funded deposit on a node, or by anyone outside. The glue around the key generation (message handling, the encryption of round 2 packages, the confirmations) has had no outside review.
+- **Run in a browser** on Esmeralda: setup, and a payment signed by approvers who were never online at the same time, up to the fully signed transaction; the node refused it because the test deposit was never funded. **Funded on a LocalNet node** (section 12): the key generation, an audited deposit, two payments by different pairs and the refusals, all accepted or refused by a stock Tari 6.3.0 node as expected. **Not tested** with funds on Esmeralda or mainnet, or by anyone outside. The glue around the key generation (message handling, the encryption of round 2 packages, the confirmations) has had no outside review.
 
 ## 19. Ootle board: the relay replaced by a contract (built; published on Esmeralda)
 
