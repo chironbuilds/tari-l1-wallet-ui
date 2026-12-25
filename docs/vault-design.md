@@ -150,6 +150,8 @@ The recipient receipt is optional. It only shows that the recipient's wallet can
 
 Cancel is a write of `sweep/<pid>/slot<i>/cancel`. The slot is in the key, so the relay only accepts it from slot i's own token, and it refuses the old form without a slot. A client counts a cancel only if it comes from the member who made the request, or from a member of that session's quorum. It also ignores a cancel once the final transaction exists. That check is client-side: the relay cannot tell what is final, because it cannot read items.
 
+The member who creates a payment request approves it in the same click (they just typed its details), so a 2-of-n payment needs one more member's click. Restarting a stuck payment carries over the approval of whoever restarts it, if they had approved the stuck one.
+
 A member can be left out of a payment. The request carries `exclude`, a list of slots, and their joins are ignored by every client. "Start this payment again" cancels the current attempt and creates a new request with the same terms that excludes the quorum members who had not done the step the round was waiting on (`stalledSlots`). It is refused if fewer than m members would remain.
 
 **Approvers do not need to be online together.** Until 23 December 2026 a signer's secret nonces and offset lived only in wasm memory, so every approver's page had to stay open on the payment until it was signed. Now each signer saves its round between visits and continues it the next time the member opens the vault:

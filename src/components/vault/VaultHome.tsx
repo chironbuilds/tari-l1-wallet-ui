@@ -6,7 +6,7 @@ import { useToast } from "../toast";
 import { formatMicro, tariToMicro, truncMiddle } from "../../lib/format";
 import { FEATURES_AND_SCRIPTS_BYTES, broadcastBaseUrl, parseAddress, submitViaMiddleware } from "../../lib/tari";
 import {
-  continuePayment, createPaymentRequest, depositMined, forgetFinishedRounds, postDeposit, depositsByOutput, markSpentFromChain, recordedOutputs, readBook, recoverFromChain, unusedDeposits,
+  continuePayment, createPaymentRequest, depositMined, forgetFinishedRounds, joinPayment, postDeposit, depositsByOutput, markSpentFromChain, recordedOutputs, readBook, recoverFromChain, unusedDeposits,
   type Deposit, type PaymentSummary, type RecipientLink, type Setup,
 } from "../../lib/vault/flow";
 import { keepKitDeposits, refreshSetup, wasm, type Unlocked } from "../../lib/vault/runtime";
@@ -519,8 +519,9 @@ function NewPayment({ entry, deposits, onCancel, onCreated }: { entry: Unlocked;
     if (!dep || fee === null || amount === null) return;
     setBusy(true);
     try {
-      const { pid, link } = await createPaymentRequest(ctx, { deposit: dep, recipient: recipient.trim(), amountMicro: amount, feeMicro: fee });
-      void link; // no recipient step: the output is locked to the address and every signer checks it
+      const { pid } = await createPaymentRequest(ctx, { deposit: dep, recipient: recipient.trim(), amountMicro: amount, feeMicro: fee });
+      // Whoever asks for a payment approves it: they just typed its details.
+      await joinPayment(ctx, pid);
       onCreated(pid);
     } catch (e) {
       toast({ tone: "error", title: "Could not create the payment", message: e instanceof Error ? e.message : String(e) });
@@ -531,11 +532,11 @@ function NewPayment({ entry, deposits, onCancel, onCreated }: { entry: Unlocked;
   return (
     <Card className="space-y-3 p-4">
       <p className="font-semibold text-[var(--tari-text)]">New payment</p>
-      <Field label="Pay from deposit">
+      {deposits.length > 1 && <Field label="Pay from deposit">
         <select className="w-full rounded-xl border bg-[var(--tari-bg-input)] px-3 py-2.5 text-sm text-[var(--tari-text)]" style={{ borderColor: "var(--tari-border)" }} value={depId} onChange={(e) => { setDepId(e.target.value); setAmountText(""); }}>
           {deposits.map((d) => <option key={d.id} value={d.id}>{formatMicro(BigInt(d.valueMicro))} tXTM{d.note === "change" ? " · change" : ""} · {new Date(d.fundedAt).toLocaleString()}</option>)}
         </select>
-      </Field>
+      </Field>}
       {minedNow === undefined && dep && <p className="text-xs text-zinc-500">Checking that this deposit is on chain…</p>}
       {minedNow === false && <Note tone="danger">This deposit is not in a block yet. Wait until it is mined before paying from it (about 2 minutes on Esmeralda): until then a payment could only go through together with its funding transaction, or not at all. If it was added more than a few minutes ago, its funding transaction did not go through.</Note>}
       {minedNow === null && <Note tone="warn">Could not check with the network that this deposit is on chain. You can still create the payment.</Note>}
@@ -561,9 +562,10 @@ function NewPayment({ entry, deposits, onCancel, onCreated }: { entry: Unlocked;
         </Note>
       )}
       {amount !== null && change !== null && change < 0n && <Note tone="danger">That is more than the deposit holds after the fee.</Note>}
-      <p className="text-xs text-zinc-500">Any {ctx.m} of the {ctx.n} members can approve. The first {ctx.m} to join become the signers.</p>
+      {amount !== null && amount > 0n && fee !== null && change !== null && change >= 0n && fee > amount && <Note tone="danger">The amount must be at least the network fee ({formatMicro(fee)} tXTM).</Note>}
+      <p className="text-xs text-zinc-500">Creating the payment approves it for you. It goes out once {ctx.m - 1} more of the other {ctx.n - 1} members approve{ctx.m === 2 ? "s" : ""}.</p>
       <div className="flex gap-2">
-        <Button loading={busy} disabled={!ok} onClick={() => void create()}><ShieldCheck size={15} /> Create payment</Button>
+        <Button loading={busy} disabled={!ok} onClick={() => void create()}><ShieldCheck size={15} /> Create and approve</Button>
         <Button variant="ghost" onClick={onCancel}>Cancel</Button>
       </div>
     </Card>
