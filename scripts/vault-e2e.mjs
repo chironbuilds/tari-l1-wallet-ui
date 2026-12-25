@@ -760,6 +760,8 @@ async function spentFromChain() {
   const byOutput2 = await flow.depositsByOutput(ctx);
   check("spent scan: a deposit a payment uses is not watched", !byOutput2.has(H(live.outputJson)) && byOutput2.size === 0, [...byOutput2.keys()].join(","));
   check("spent scan: so its payment being mined marks nothing", flow.markSpentFromChain(ctx, byOutput2, [H(live.outputJson)]) === 0);
+  const rec = await flow.recordedOutputs(ctx);
+  check("spent scan: the recorded outputs still name it, so the scan does not call it missing", rec.has(H(live.outputJson)) && !rec.has(H(old.outputJson)) && rec.size === 1);
 }
 
 async function refusedSends() {

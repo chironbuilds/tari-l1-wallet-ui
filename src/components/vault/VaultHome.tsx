@@ -6,7 +6,7 @@ import { useToast } from "../toast";
 import { formatMicro, tariToMicro, truncMiddle } from "../../lib/format";
 import { FEATURES_AND_SCRIPTS_BYTES, broadcastBaseUrl, parseAddress, submitViaMiddleware } from "../../lib/tari";
 import {
-  continuePayment, createPaymentRequest, depositMined, forgetFinishedRounds, joinPayment, postDeposit, depositsByOutput, markSpentFromChain, readBook, recoverFromChain, unusedDeposits,
+  continuePayment, createPaymentRequest, depositMined, forgetFinishedRounds, joinPayment, postDeposit, depositsByOutput, markSpentFromChain, recordedOutputs, readBook, recoverFromChain, unusedDeposits,
   type Deposit, type PaymentSummary, type RecipientLink, type Setup,
 } from "../../lib/vault/flow";
 import { keepKitDeposits, refreshSetup, wasm, type Unlocked } from "../../lib/vault/runtime";
@@ -248,6 +248,7 @@ function Ready({ entry, onBack, openSid }: { entry: Unlocked; onBack: () => void
           createdAt={vault.createdAt}
           member={{
             watch: () => depositsByOutput(ctx),
+            recorded: () => recordedOutputs(ctx),
             markSpent: (byOutput, spent) => {
               const n = markSpentFromChain(ctx, byOutput, spent);
               if (n > 0) bump((x) => x + 1);

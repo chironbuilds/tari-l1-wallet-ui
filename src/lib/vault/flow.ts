@@ -1404,6 +1404,15 @@ export async function recoverFromChain(ctx: VaultCtx, hashes: string[], fetchOut
 }
 
 /** The output hash of every deposit this wallet counts (for a chain scan to watch), with the records naming it. */
+/** Output hashes every deposit record names, used or not: an unspent vault output outside it is missing from the records. */
+export async function recordedOutputs(ctx: VaultCtx): Promise<Set<string>> {
+  const out = new Set<string>();
+  for (const d of (await readBook(ctx)).deposits) {
+    try { out.add(ctx.wasm.vaultOutputHash(ctx.network, d.outputJson)); } catch { /* unreadable: names nothing */ }
+  }
+  return out;
+}
+
 export async function depositsByOutput(ctx: VaultCtx): Promise<Map<string, string[]>> {
   const out = new Map<string, string[]>();
   const book = await readBook(ctx);

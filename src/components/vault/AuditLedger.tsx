@@ -35,6 +35,8 @@ export interface MemberScan {
   watch: () => Promise<Map<string, string[]>>;
   /** Stops counting the deposits seen spent; returns how many. Local to this browser. */
   markSpent: (byOutput: Map<string, string[]>, spent: string[]) => number;
+  /** Output hashes the vault's deposit records name. */
+  recorded: () => Promise<Set<string>>;
   /** Posts records for unspent vault outputs the records miss; returns how many. */
   recover: (hashes: string[]) => Promise<number>;
 }
@@ -43,12 +45,14 @@ export function AuditLedger({ pkg, member }: { pkg: AuditPackage; member?: Membe
   const toast = useToast();
   const [recovering, setRecovering] = useState(false);
   const [spentNote, setSpentNote] = useState<string | null>(null);
+  const [missing, setMissing] = useState<string[]>([]);
 
   async function recover(hashes: string[]) {
     if (!member) return;
     setRecovering(true);
     try {
       const n = await member.recover(hashes);
+      if (n > 0) setMissing([]);
       toast(n > 0
         ? { tone: "success", title: `Added ${n} deposit${n === 1 ? "" : "s"}`, message: "They were on the chain but missing from the vault's records. Every member now sees them." }
         : { tone: "info", title: "Nothing to add", message: "Every vault output found on the chain is already in the vault's records." });
@@ -69,6 +73,7 @@ export function AuditLedger({ pkg, member }: { pkg: AuditPackage; member?: Membe
     stop.current = false;
     setLedger(null);
     setSpentNote(null);
+    setMissing([]);
     try {
       const tip = (await rpcTip()).height;
       const from = start.trim()
@@ -91,6 +96,8 @@ export function AuditLedger({ pkg, member }: { pkg: AuditPackage; member?: Membe
       setLedger(out);
       if (member && byOutput) {
         const n = member.markSpent(byOutput, out.spentWatched);
+        const recorded = await member.recorded();
+        setMissing(out.unspent.map((u) => u.hash).filter((h) => !recorded.has(h)));
         if (n > 0) setSpentNote(`${n} deposit${n === 1 ? " this wallet counted was" : "s this wallet counted were"} already spent on the chain (for example listed by an old backup). This wallet no longer counts ${n === 1 ? "it" : "them"}.`);
       }
       setProgress(stop.current ? "Stopped early. The list below covers only the blocks read." : `Read blocks ${from} to ${tip}.`);
@@ -119,13 +126,15 @@ export function AuditLedger({ pkg, member }: { pkg: AuditPackage; member?: Membe
           </p>
           {ledger.entries.length === 0 && <Note>No vault activity found in these blocks.</Note>}
           {spentNote && <Note tone="warn">{spentNote}</Note>}
-          {member && ledger.unspent.length > 0 && (
+          {member && missing.length > 0 && (
             <div className="space-y-1">
-              <Button variant="outline" loading={recovering} onClick={() => void recover(ledger.unspent.map((u) => u.hash))}>Add any missing deposits to the vault</Button>
-              <p className="text-xs text-zinc-500">
-                If the vault's records lost a deposit (a server or board gone, no backup), this rebuilds it from the chain so the vault can spend it again.
-                Outputs the records already hold are left as they are.
-              </p>
+              <Note tone="warn">
+                {missing.length === 1 ? "1 vault output on the chain is" : `${missing.length} vault outputs on the chain are`} missing from the vault's records,
+                so the vault cannot spend {missing.length === 1 ? "it" : "them"} yet (a server or board lost {missing.length === 1 ? "its record" : "their records"}, with no backup).
+              </Note>
+              <Button variant="outline" loading={recovering} onClick={() => void recover(missing)}>
+                Add {missing.length === 1 ? "it" : `all ${missing.length}`} to the vault
+              </Button>
             </div>
           )}
           {ledger.entries.map((e, i) => (
