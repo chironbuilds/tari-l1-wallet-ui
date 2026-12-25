@@ -76,8 +76,10 @@ async function scanFor(wallet, from, to) {
 
 const PORT = 18600 + Math.floor(Math.random() * 300);
 const base = `http://127.0.0.1:${PORT}/api/vault`;
+const relayDir = fs.mkdtempSync(path.join(os.tmpdir(), "vault-localnet-relay-"));
+let server2 = null;
 const server = startServer({
-  port: PORT, bind: "127.0.0.1", dataDir: fs.mkdtempSync(path.join(os.tmpdir(), "vault-localnet-relay-")), corsOrigins: new Set(),
+  port: PORT, bind: "127.0.0.1", dataDir: relayDir, corsOrigins: new Set(),
   verifyMember: (address, purpose, message, nonce, sig) => wasm.verifyVaultMember(address, purpose, message, nonce, sig),
 });
 await new Promise((r) => setTimeout(r, 200));
@@ -365,8 +367,46 @@ try {
   const got6 = await scanFor(rcp, t + 1, await tip());
   check("all: the recipient has the change less the fee", got6.length === 1 && got6[0].handle.valueMicro === all);
   check("all: no change deposit appears for it", !(await flow.readBook(visit(a))).deposits.some((d) => d.id === `chg-${pid6}`));
+
+  // 13. The relay loses every deposit, payment and receipt record (restored from an old copy that kept only the
+  // membership and keys). A member reads the chain with the audit key, rebuilds the vault's unspent deposits, and
+  // the rebuilt records pay a payment that the node accepts.
+  const kept = JSON.parse(fs.readFileSync(path.join(relayDir, `${vid}.json`), "utf8"));
+  const lostPrefixes = ["dep/", "sweep/", "pay/", "r/"];
+  kept.items = Object.fromEntries(Object.entries(kept.items).filter(([k]) => !lostPrefixes.some((x) => k.startsWith(x))));
+  const relayDir2 = fs.mkdtempSync(path.join(os.tmpdir(), "vault-localnet-relay2-"));
+  fs.writeFileSync(path.join(relayDir2, `${vid}.json`), JSON.stringify(kept));
+  const PORT2 = PORT + 1, base2 = `http://127.0.0.1:${PORT2}/api/vault`;
+  server2 = startServer({ port: PORT2, bind: "127.0.0.1", dataDir: relayDir2, corsOrigins: new Set(), verifyMember: (ad, pu, me, no, si) => wasm.verifyVaultMember(ad, pu, me, no, si) });
+  await new Promise((r) => setTimeout(r, 200));
+  const sealKey = await C.importSecretKey(vaultKey);
+  const relays2 = new Map(members.map((mem) => [mem.slot, new VaultRelay(base2, vid, sealKey)]));
+  const visit2 = (mem) => ({ ...visit(mem), relay: relays2.get(mem.slot) });
+  const before13 = await flow.readBook(visit2(a));
+  check("rebuilt: the restored relay has the vault but no deposits or payments", before13.deposits.length === 0 && before13.payments.length === 0);
+  const deps13 = A.wasmAuditDeps(wasm, setup.record, audit.secretHex, (h, cs, hs) => R.rpcFullOutputs(h, cs, hs));
+  const ledger13 = A.summarize(await A.buildLedger(await R.rpcBlockBatch(start + 1, await tip()), deps13));
+  const rebuilt = await flow.recoverFromChain(visit2(a), ledger13.unspent.map((u) => u.hash), (h) => R.rpcFetchOutputJson(h));
+  const book13 = await flow.readBook(visit2(b));
+  const sum13 = book13.deposits.reduce((x, d) => x + BigInt(d.valueMicro), 0n);
+  check("rebuilt: every unspent vault output is rebuilt from the chain, and another member counts them all",
+    ledger13.unspent.length >= 1 && rebuilt.length === ledger13.unspent.length && book13.deposits.length === rebuilt.length && sum13 === ledger13.balanceMicro,
+    `${rebuilt.length} rebuilt of ${ledger13.unspent.length}, ${sum13} vs ${ledger13.balanceMicro}`);
+  const from13 = book13.deposits[0];
+  const pay13 = BigInt(from13.valueMicro) / 4n;
+  const p13 = await flow.createPaymentRequest(visit2(a), { deposit: from13, recipient: addressOf(rcp), amountMicro: pay13, feeMicro: fee1 });
+  for (const mem of Q) await flow.joinPayment(visit2(mem), p13.pid);
+  let v13 = null;
+  for (let r = 0; r < 16 && v13?.phase !== "published"; r++) for (const mem of QR) { ({ view: v13 } = await flow.continuePayment(visit2(mem), p13.pid)); if (v13?.phase === "published") break; }
+  check("rebuilt: a payment from a rebuilt deposit is accepted by the node", v13?.phase === "published", `${v13?.phase} ${sends.at(-1)}`);
+  t = await tip();
+  mine(1, addressOf(new wasm.WasmWallet(NET)));
+  await waitTip(t + 1);
+  const got13 = await scanFor(rcp, t + 1, await tip());
+  check("rebuilt: the recipient has it", got13.some((g) => g.handle.valueMicro === pay13));
 } finally {
   server.close();
+  server2?.close();
 }
 console.log(fails ? `${fails} FAILED` : "ALL PASSED");
 process.exit(fails ? 1 : 0);
