@@ -14,6 +14,7 @@ import {
   type WasmTariAddress,
 } from "@chironbuilder/tari-l1-wasm";
 import type { NetworkId } from "./lib/tari";
+import { announceWalletGone } from "./lib/walletEvents";
 import {
   scanRange,
   fetchMiddlewareTip,
@@ -764,6 +765,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   );
 
   const forget = useCallback(() => {
+    announceWalletGone();
     for (const h of handles.current.values()) h.free();
     handles.current.clear();
     wallet?.free();
@@ -791,6 +793,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
 
   const lock = useCallback(() => {
     if (!encBackup) return; // no PIN set on this device yet — nothing to lock into
+    announceWalletGone();
     for (const h of handles.current.values()) h.free();
     handles.current.clear();
     wallet?.free();

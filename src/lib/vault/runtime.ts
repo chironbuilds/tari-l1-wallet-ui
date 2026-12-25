@@ -18,6 +18,7 @@ import { definitionHash } from "./definition";
 import { L1_NETWORK_BYTE, VAULT_BOARD_TEMPLATE, ootleBoardChain, readBoard } from "./ootleChain";
 import { indexerUrlFor, toOotleNetwork, type NetworkName, type OotleAccount } from "@chironbuilder/ootle-sdk";
 import { saveVault, type StoredVault } from "./storage";
+import { WALLET_GONE_EVENT } from "../walletEvents";
 import { getRpcNetwork, rpcOutputOnChain, rpcSubmit, rpcTip } from "../rpc";
 
 const RELAY_KEY = "tari-l1-wallet/vault-relay";
@@ -176,10 +177,17 @@ async function unlockBoardVault(stored: StoredVault, wallet: Wallet, ootle: Ootl
   return finishUnlock(vault, wallet, "", signer, relay);
 }
 
+/** Drops every unlocked vault: its signer (a threshold vault's key share), token and sealing key. */
 export function lockAllVaults(): void {
-  for (const u of unlocked.values()) u.signer.free();
+  for (const u of unlocked.values()) {
+    u.signer.free();
+    u.dkg?.free();
+  }
   unlocked.clear();
 }
+// Locking or forgetting the wallet frees it; a vault opened with it must not outlive it (its secrets would stay in
+// memory, and its round store would use the freed wallet).
+if (typeof window !== "undefined") window.addEventListener(WALLET_GONE_EVENT, lockAllVaults);
 
 export { wasm };
 

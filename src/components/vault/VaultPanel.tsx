@@ -533,7 +533,9 @@ function Unlock({ vault, onBack, openSid, onMoved }: { vault: StoredVault; onBac
   const { wallet } = useStore();
   const onOotle = vault.backend === "ootle";
   const l2 = useOotleIdentity(onOotle);
-  const [entry, setEntry] = useState<Unlocked | null>(() => getUnlocked(vault.vid) ?? null);
+  // Only a vault opened with this wallet: one opened before a lock or a network switch holds another wallet.
+  const [opened, setEntry] = useState<Unlocked | null>(() => getUnlocked(vault.vid) ?? null);
+  const entry = opened && opened.wallet === wallet ? opened : null;
   const [error, setError] = useState<string | null>(null);
   const [showMove, setShowMove] = useState(false);
 
