@@ -341,13 +341,14 @@ function Create({ onDone, onBack }: { onDone: (vid: string) => void; onBack: () 
       </Field>
       <Field label="How many people hold keys?">
         <Segmented
+          wrap
           value={String(n)}
           onChange={(v) => { const next = Number(v); setN(next); if (m > next) setM(next); }}
           options={Array.from({ length: 11 }, (_, i) => i + 2).map((x) => ({ value: String(x), label: String(x) }))}
         />
       </Field>
       <Field label="Approvals needed to spend" hint={m === n ? `${m} of ${n}: all ${n} people must approve each payment together; fewer can do nothing.` : `${m} of ${n}: any ${m} of the ${n} people can approve a payment together; fewer than ${m} can do nothing.`}>
-        <Segmented value={String(m)} onChange={(v) => setM(Number(v))} options={mChoices.map((x) => ({ value: String(x), label: String(x) }))} />
+        <Segmented wrap value={String(m)} onChange={(v) => setM(Number(v))} options={mChoices.map((x) => ({ value: String(x), label: String(x) }))} />
       </Field>
       {m === n && (
         <Note tone="warn">

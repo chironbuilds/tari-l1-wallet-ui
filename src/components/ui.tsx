@@ -156,6 +156,7 @@ export function Segmented<T extends string>({
   options,
   className,
   fill = false,
+  wrap = false,
 }: {
   value: T;
   onChange: (v: T) => void;
@@ -163,12 +164,15 @@ export function Segmented<T extends string>({
   className?: string;
   /** Stretch across the container, sharing the width equally, instead of sizing to the labels. */
   fill?: boolean;
+  /** Many options (such as numbers): wrap onto more lines on a narrow screen instead of running off its edge. */
+  wrap?: boolean;
 }) {
   return (
     <div
       className={cn(
-        "items-center gap-1 rounded-full border border-[var(--tari-border)] bg-[var(--tari-bg-input)] p-1",
-        fill ? "flex w-full" : "inline-flex max-w-full",
+        "items-center gap-1 border border-[var(--tari-border)] bg-[var(--tari-bg-input)] p-1",
+        wrap ? "rounded-2xl" : "rounded-full",
+        fill ? "flex w-full" : wrap ? "inline-flex max-w-full flex-wrap" : "inline-flex max-w-full",
         className,
       )}
     >
