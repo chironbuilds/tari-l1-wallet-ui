@@ -224,17 +224,6 @@ export function PaymentCard({ ctx, vault, sid, onBack, onOpen }: { ctx: VaultCtx
           Start this payment again
         </Button>
       )}
-      {!stale && !unrequested && (stalled.length > 0 || blamed.length > 0) && (
-        <div className="space-y-2">
-          <Note tone="warn">
-            {blamed.length > 0
-              ? `The signature from ${blamed.map(nameOf).join(" and ")} did not check out. `
-              : `${stalled.map(nameOf).join(" and ")} has not responded for over two minutes. `}
-            Any {ctx.m} of {ctx.n} members can approve, so you can start the payment again without them.
-          </Note>
-          <Button loading={busy} onClick={() => void redo()}>Start again without them</Button>
-        </div>
-      )}
 
       {unrequested && (
         <div className="space-y-2">
@@ -251,6 +240,16 @@ export function PaymentCard({ ctx, vault, sid, onBack, onOpen }: { ctx: VaultCtx
       )}
 
       {view.mine.approved && view.phase !== "published" && view.phase !== "ready" && <Note>You approved. Waiting for the rest.</Note>}
+      {!stale && !unrequested && (stalled.length > 0 || blamed.length > 0) && (
+        <div className="space-y-2">
+          {blamed.length > 0 ? (
+            <Note tone="warn">The signature from {blamed.map(nameOf).join(" and ")} did not check out. Any {ctx.m} of {ctx.n} members can approve, so you can start the payment again without them.</Note>
+          ) : (
+            <Note>If you would rather not wait for {stalled.map(nameOf).join(" and ")}: any {ctx.m} of {ctx.n} members can approve, so you can start the payment again without them.</Note>
+          )}
+          <Button loading={busy} onClick={() => void redo()}>Start again without them</Button>
+        </div>
+      )}
 
       {view.phase === "ready" && (
         <div className="space-y-2">
