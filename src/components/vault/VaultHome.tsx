@@ -180,6 +180,12 @@ function Ready({ entry, onBack, openSid }: { entry: Unlocked; onBack: () => void
   const [payments, setPayments] = useState<PaymentSummary[]>([]);
   const [open, setOpen] = useState<string | null>(openSid ?? null);
   const [mode, setMode] = useState<"home" | "fund" | "pay">("home");
+  // A payment link opened while this vault is already on screen (same tab) shows that payment.
+  useEffect(() => {
+    if (!openSid) return;
+    setOpen(openSid);
+    setMode("home");
+  }, [openSid]);
   const [loaded, setLoaded] = useState(false);
   const [, bump] = useState(0);
 
@@ -215,7 +221,8 @@ function Ready({ entry, onBack, openSid }: { entry: Unlocked; onBack: () => void
   const total = free.reduce((a, d) => a + BigInt(d.valueMicro), 0n);
 
   if (open) {
-    return <PaymentCard ctx={ctx} vault={vault} sid={open} onBack={() => setOpen(null)} />;
+    // Keyed by payment: nothing of one payment's card (its approval above all) may carry over to another.
+    return <PaymentCard key={open} ctx={ctx} vault={vault} sid={open} onBack={() => setOpen(null)} />;
   }
   return (
     <div className="space-y-5">
