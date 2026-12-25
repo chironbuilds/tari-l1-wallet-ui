@@ -11,7 +11,7 @@ import { Note, Step, usePoll } from "./shared";
 
 type Review = Awaited<ReturnType<typeof reviewTerms>>;
 
-export function PaymentCard({ ctx, vault, sid, onBack }: { ctx: VaultCtx; vault: StoredVault; sid: string; onBack: () => void }) {
+export function PaymentCard({ ctx, vault, sid, onBack, onOpen }: { ctx: VaultCtx; vault: StoredVault; sid: string; onBack: () => void; onOpen?: (sid: string) => void }) {
   const toast = useToast();
   const [view, setView] = useState<SweepView | null>(null);
   const [summary, setSummary] = useState<PaymentSummary | null>(null);
@@ -109,8 +109,14 @@ export function PaymentCard({ ctx, vault, sid, onBack }: { ctx: VaultCtx; vault:
       await cancelSweep(ctx, sid);
       const { pid, link } = await createPaymentRequest(ctx, { deposit, recipient: summary.recipient, amountMicro: summary.amountMicro, feeMicro: summary.feeMicro, requireReceipt: summary.request?.terms.requireReceipt === true, exclude: [...exclude] });
       void link;
-      toast({ tone: "success", title: "Payment started again", message: exclude.size ? `${exclude.size} member${exclude.size === 1 ? "" : "s"} who did not respond will be left out. Approve it again to get it moving.` : "Approve it again to get it moving." });
-      onBack();
+      // Same terms as the payment this member approved: their approval carries over. Someone who had not
+      // approved it is not approved for by starting it again.
+      const carried = !!summary.request?.iJoined;
+      if (carried) await joinPayment(ctx, pid);
+      const left = exclude.size ? `${exclude.size} member${exclude.size === 1 ? "" : "s"} who did not respond will be left out. ` : "";
+      toast({ tone: "success", title: "Payment started again", message: carried ? `${left}Your approval carries over; it waits for the others.` : `${left}Approve it to get it moving.` });
+      if (onOpen) onOpen(pid);
+      else onBack();
     } catch (e) {
       toast({ tone: "error", title: "Could not start it again", message: e instanceof Error ? e.message : String(e) });
     } finally {
@@ -136,6 +142,10 @@ export function PaymentCard({ ctx, vault, sid, onBack }: { ctx: VaultCtx; vault:
     const r = summary.request;
     const names = r.joins.map((j) => ctx.setup.members[j.index]?.label).filter(Boolean);
     const cancelledReq = r.cancelled;
+    const excluded = r.terms.exclude ?? [];
+    const leftOut = excluded.includes(ctx.slot);
+    const eligible = ctx.n - excluded.length;
+    const needsPeople = !cancelledReq && r.joins.length < ctx.m;
     return (
       <div className="space-y-5">
         <Back onBack={onBack} badge={<PhaseBadge phase={summary.phase} />} />
@@ -154,13 +164,16 @@ export function PaymentCard({ ctx, vault, sid, onBack }: { ctx: VaultCtx; vault:
               <Step done={r.joins.length >= ctx.m} active={r.joins.length < ctx.m}>Approvals ({Math.min(r.joins.length, ctx.m)} of {ctx.m})</Step>
             </ol>
             {names.length > 0 && <p className="text-sm text-zinc-500">Approved by: {names.join(", ")}</p>}
-            {!r.iJoined && r.joins.length < ctx.m && (
+            {leftOut && needsPeople && (
+              <Note>You were left out of this payment: an earlier attempt waited on you and was started again without you. The other {eligible} members can approve it.</Note>
+            )}
+            {!leftOut && !r.iJoined && r.joins.length < ctx.m && (
               <div className="space-y-2">
-                <Note>Any {ctx.m} of the {ctx.n} members can approve. Check the address and amount above, then approve.</Note>
+                <Note>Any {ctx.m} of the {eligible} members{excluded.length ? " still in this payment" : ""} can approve. Check the address and amount above, then approve.</Note>
                 <Button loading={busy} onClick={() => void joinRequest()}><CheckCircle2 size={15} /> Approve this payment</Button>
               </div>
             )}
-            {!r.iJoined && r.joins.length >= ctx.m && <Note>Enough members have already approved this payment, so you are not needed for it.</Note>}
+            {!leftOut && !r.iJoined && r.joins.length >= ctx.m && <Note>Enough members have already approved this payment, so you are not needed for it.</Note>}
             {r.iJoined && r.joins.length < ctx.m && <Note>You approved. Waiting for {ctx.m - r.joins.length} more member{ctx.m - r.joins.length === 1 ? "" : "s"}. You can close this page: your wallet carries on with this payment whenever you open the vault.</Note>}
             <Button variant="outline" loading={busy} onClick={() => void cancel()}>Cancel this payment</Button>
           </>
@@ -175,13 +188,13 @@ export function PaymentCard({ ctx, vault, sid, onBack }: { ctx: VaultCtx; vault:
             </div>
           </Card>
         )}
-        <Card className="space-y-2 p-4">
+        {needsPeople && <Card className="space-y-2 p-4">
           <p className="text-xs font-semibold tracking-wider text-zinc-500 uppercase">Invite members to this payment</p>
           <div className="flex items-center gap-2 rounded-xl border p-2.5" style={{ borderColor: "var(--tari-border)" }}>
             <input readOnly value={linkUrl(window.location.origin, { t: "sweep", vid: vault.vid, sid })} className="min-w-0 flex-1 truncate bg-transparent font-mono text-[11px] text-zinc-500 outline-none" onFocus={(e) => e.currentTarget.select()} />
             <CopyButton text={linkUrl(window.location.origin, { t: "sweep", vid: vault.vid, sid })} />
           </div>
-        </Card>
+        </Card>}
       </div>
     );
   }
@@ -318,14 +331,14 @@ export function PaymentCard({ ctx, vault, sid, onBack }: { ctx: VaultCtx; vault:
           </div>
         </Card>
       )}
-      <Card className="space-y-2 p-4">
+      {!cancelled && view.phase !== "published" && <Card className="space-y-2 p-4">
         <p className="text-xs font-semibold tracking-wider text-zinc-500 uppercase">Invite approvers to this payment</p>
         <div className="flex items-center gap-2 rounded-xl border p-2.5" style={{ borderColor: "var(--tari-border)" }}>
           <input readOnly value={shareLink} className="min-w-0 flex-1 truncate bg-transparent font-mono text-[11px] text-zinc-500 outline-none" onFocus={(e) => e.currentTarget.select()} />
           <CopyButton text={shareLink} />
         </div>
         <p className="text-[11px] text-zinc-500">Safe to share with other vault members: it holds no secrets. They still need to unlock their own vault.</p>
-      </Card>
+      </Card>}
       {canCancel && (
         <Button variant="outline" loading={busy} onClick={() => void cancel()}>Cancel this payment</Button>
       )}

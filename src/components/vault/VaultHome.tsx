@@ -222,7 +222,7 @@ function Ready({ entry, onBack, openSid }: { entry: Unlocked; onBack: () => void
 
   if (open) {
     // Keyed by payment: nothing of one payment's card (its approval above all) may carry over to another.
-    return <PaymentCard key={open} ctx={ctx} vault={vault} sid={open} onBack={() => setOpen(null)} />;
+    return <PaymentCard key={open} ctx={ctx} vault={vault} sid={open} onBack={() => setOpen(null)} onOpen={setOpen} />;
   }
   return (
     <div className="space-y-5">
