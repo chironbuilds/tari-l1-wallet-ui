@@ -343,12 +343,18 @@ function Create({ onDone, onBack }: { onDone: (vid: string) => void; onBack: () 
         <Segmented
           value={String(n)}
           onChange={(v) => { const next = Number(v); setN(next); if (m > next) setM(next); }}
-          options={[3, 4, 5, 6, 7, 9, 12].map((x) => ({ value: String(x), label: String(x) }))}
+          options={Array.from({ length: 11 }, (_, i) => i + 2).map((x) => ({ value: String(x), label: String(x) }))}
         />
       </Field>
-      <Field label="Approvals needed to spend" hint={`${m} of ${n}: any ${m} of the ${n} people can approve a payment together; fewer than ${m} can do nothing.`}>
+      <Field label="Approvals needed to spend" hint={m === n ? `${m} of ${n}: all ${n} people must approve each payment together; fewer can do nothing.` : `${m} of ${n}: any ${m} of the ${n} people can approve a payment together; fewer than ${m} can do nothing.`}>
         <Segmented value={String(m)} onChange={(v) => setM(Number(v))} options={mChoices.map((x) => ({ value: String(x), label: String(x) }))} />
       </Field>
+      {m === n && (
+        <Note tone="warn">
+          Every one of the {n} people must approve every payment. If any one of them loses their wallet and its backup, or stops answering,
+          the money in this vault can never be spent. Fewer approvals than people (for example {n === 2 ? "2 of 3" : `${n - 1} of ${n}`}) leaves room for that.
+        </Note>
+      )}
       <label className="flex items-start gap-2.5 text-sm text-[var(--tari-text)]">
         <input type="checkbox" className="mt-1" checked={withAudit} disabled={kind === "threshold"} onChange={(e) => setAudit(e.target.checked)} />
         <span>

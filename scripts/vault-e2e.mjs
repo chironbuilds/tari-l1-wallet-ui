@@ -1009,6 +1009,14 @@ try {
   await runSweep(2, 3, [0, 2], "2-of-3");
   await runSweep(3, 5, [1, 3, 4], "3-of-5");
   const big = await runSweep(5, 7, [0, 1, 3, 5, 6], "5-of-7");
+  // Sizes the create screen offers since 25 December 2026 (any 2 to 12 members): the smallest, sizes the buttons
+  // left out, and every member required.
+  await runSweep(2, 2, [0, 1], "2-of-2");
+  await runSweep(3, 8, [2, 5, 7], "3-of-8");
+  await runSweep(6, 11, [0, 2, 4, 6, 8, 10], "6-of-11");
+  await runSweep(10, 10, [0, 1, 2, 3, 4, 5, 6, 7, 8, 9], "10-of-10");
+  await runSweep(2, 2, [0, 1], "threshold 2-of-2", true);
+  await runSweep(4, 10, [1, 3, 6, 9], "threshold 4-of-10", true);
 
   // --- threshold vault: key from the distributed key generation, spent through the same relay flow ---
   {
