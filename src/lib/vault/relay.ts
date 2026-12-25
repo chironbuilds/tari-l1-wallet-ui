@@ -18,17 +18,16 @@ const TIMEOUT_MS = 15_000;
 async function call(base: string, path: string, init?: RequestInit): Promise<Response> {
   const isRead = !init?.method || init.method === "GET";
   const attempts = isRead ? 3 : 1;
-  let failure: unknown = null;
   for (let attempt = 0; attempt < attempts; attempt++) {
     if (attempt > 0) await new Promise((r) => setTimeout(r, 400 * attempt));
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), TIMEOUT_MS);
     try {
       const res = await fetch(`${base}${path}`, { ...init, signal: controller.signal });
-      if (res.status >= 500 && attempt + 1 < attempts) { failure = res.status; continue; }
+      if (res.status >= 500 && attempt + 1 < attempts) continue;
       return res;
-    } catch (e) {
-      failure = e;
+    } catch {
+      /* retried, or reported below */
     } finally {
       clearTimeout(timer);
     }

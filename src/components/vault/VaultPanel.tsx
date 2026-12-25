@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
 import { ArrowLeft, Copy, KeyRound, Plus, ShieldCheck, Users } from "lucide-react";
 import { useStore } from "../../store";
-import { Badge, Button, Card, CopyButton, Field, Segmented, TextInput } from "../ui";
+import { Badge, Button, Card, Field, Segmented, TextInput } from "../ui";
 import { useToast } from "../toast";
 import { importSecretKey, newSecretKey } from "../../lib/vault/crypto";
 import { adoptedRelayId, createRelayVault, readVaultMeta, VaultRelay } from "../../lib/vault/relay";
@@ -9,7 +9,7 @@ import { inviteMatches, linkUrl, parseLink, type VaultLink } from "../../lib/vau
 import { claimMySlot, mySlot, publishVaultKey, spendKeyOf } from "../../lib/vault/membership";
 import { loadVaults, removeVault, saveVault, type StoredVault } from "../../lib/vault/storage";
 import { getUnlocked, relayBase, unlockVault, wasm, type Unlocked } from "../../lib/vault/runtime";
-import { Note, NETWORK_FOR_VAULTS } from "./shared";
+import { LinkBox, Note, NETWORK_FOR_VAULTS } from "./shared";
 import { VaultHome } from "./VaultHome";
 import { ReceiptPage } from "./ReceiptPage";
 import { AuditLedger, decodeAuditPackage, type AuditPackage } from "./AuditLedger";
@@ -309,10 +309,7 @@ function Create({ onDone, onBack }: { onDone: (vid: string) => void; onBack: () 
           Send this one link to the other members. It holds no secret: each person opens it with their own wallet (the address you
           listed for them), and that wallet is what makes them a member.
         </p>
-        <div className="flex items-center gap-2 rounded-xl border p-2.5" style={{ borderColor: "var(--tari-border)" }}>
-          <input readOnly value={done.link} className="min-w-0 flex-1 truncate bg-transparent font-mono text-[11px] text-zinc-500 outline-none" onFocus={(e) => e.currentTarget.select()} />
-          <CopyButton text={done.link} />
-        </div>
+        <LinkBox value={done.link} />
         <Button onClick={() => onDone(done.vid)}>Continue</Button>
       </div>
     );

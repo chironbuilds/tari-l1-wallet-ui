@@ -6,7 +6,7 @@ import { useToast } from "../toast";
 import { formatMicro, tariToMicro, truncMiddle } from "../../lib/format";
 import { FEATURES_AND_SCRIPTS_BYTES, broadcastBaseUrl, parseAddress, submitViaMiddleware } from "../../lib/tari";
 import {
-  continuePayment, createPaymentRequest, depositMined, forgetFinishedRounds, joinPayment, postDeposit, depositsByOutput, markSpentFromChain, recordedOutputs, readBook, recoverFromChain, unusedDeposits,
+  continuePayment, createPaymentRequest, depositMined, forgetFinishedRounds, postDeposit, depositsByOutput, markSpentFromChain, recordedOutputs, readBook, recoverFromChain, unusedDeposits,
   type Deposit, type PaymentSummary, type RecipientLink, type Setup,
 } from "../../lib/vault/flow";
 import { keepKitDeposits, refreshSetup, wasm, type Unlocked } from "../../lib/vault/runtime";
@@ -17,7 +17,7 @@ import { createBackup } from "../../lib/vault/backup";
 import { loadShare } from "../../lib/vault/shares";
 import { loadVaults, saveVault } from "../../lib/vault/storage";
 import { AuditLedger, encodeAuditPackage, type MemberScan } from "./AuditLedger";
-import { Note, Step, usePoll } from "./shared";
+import { LinkBox, Note, Step, usePoll } from "./shared";
 
 const FEE_PER_GRAM = 5n;
 
@@ -107,10 +107,7 @@ function SettingUpThreshold({ entry, onBack }: { entry: Unlocked; onBack: () => 
       {!failed && rank === 0 && (
         <div className="space-y-2">
           <p className="text-sm text-zinc-500">Every member must open this link with their own wallet and keep this page open until the key is ready:</p>
-          <div className="flex items-center gap-2 rounded-xl border p-2.5" style={{ borderColor: "var(--tari-border)" }}>
-            <input readOnly value={link} className="min-w-0 flex-1 truncate bg-transparent font-mono text-[11px] text-zinc-500 outline-none" onFocus={(e) => e.currentTarget.select()} />
-            <CopyButton text={link} />
-          </div>
+          <LinkBox value={link} />
         </div>
       )}
       {!failed && entry.staleSlots && entry.staleSlots.length > 0 && (
@@ -149,10 +146,7 @@ function SettingUp({ entry, setup, onBack }: { entry: Unlocked; setup: Setup; on
       {!allJoined && !setup.waitingForKey && (
         <div className="space-y-2">
           <p className="text-sm text-zinc-500">Waiting for the other members to open this link with their own wallet:</p>
-          <div className="flex items-center gap-2 rounded-xl border p-2.5" style={{ borderColor: "var(--tari-border)" }}>
-            <input readOnly value={link} className="min-w-0 flex-1 truncate bg-transparent font-mono text-[11px] text-zinc-500 outline-none" onFocus={(e) => e.currentTarget.select()} />
-            <CopyButton text={link} />
-          </div>
+          <LinkBox value={link} />
         </div>
       )}
       {setup.members.length > 0 && (

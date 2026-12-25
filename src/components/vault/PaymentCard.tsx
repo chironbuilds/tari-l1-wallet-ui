@@ -1,50 +1,29 @@
-import { useEffect, useRef, useState } from "react";
-import { ArrowLeft, CheckCircle2, ShieldAlert } from "lucide-react";
-import { Badge, Button, Card, CopyButton } from "../ui";
+import { useEffect, useState } from "react";
+import { ArrowLeft, CheckCircle2 } from "lucide-react";
+import { Badge, Button, Card } from "../ui";
 import { useToast } from "../toast";
 import { formatMicro, truncMiddle } from "../../lib/format";
-import { BadPartialError, cancelSweep, continuePayment, createPaymentRequest, joinPayment, readPayment, resolveDeposit, reviewTerms, stalledSlots, type PaymentSummary, type SweepView, type VaultCtx } from "../../lib/vault/flow";
+import { BadPartialError, cancelSweep, continuePayment, createPaymentRequest, joinPayment, resolveDeposit, stalledSlots, type PaymentSummary, type SweepView, type VaultCtx } from "../../lib/vault/flow";
 import { linkUrl } from "../../lib/vault/links";
 import type { StoredVault } from "../../lib/vault/storage";
 import { PhaseBadge } from "./VaultHome";
-import { Note, Step, usePoll } from "./shared";
-
-type Review = Awaited<ReturnType<typeof reviewTerms>>;
+import { LinkBox, Note, Step, usePoll } from "./shared";
 
 export function PaymentCard({ ctx, vault, sid, onBack, onOpen }: { ctx: VaultCtx; vault: StoredVault; sid: string; onBack: () => void; onOpen?: (sid: string) => void }) {
   const toast = useToast();
   const [view, setView] = useState<SweepView | null>(null);
   const [summary, setSummary] = useState<PaymentSummary | null>(null);
-  const [review, setReview] = useState<Review>(null);
   const [error, setError] = useState<string | null>(null);
-  const [joined, setJoined] = useState(false);
-  const [approved, setApproved] = useState(false);
   const [busy, setBusy] = useState(false);
   const [publishing, setPublishing] = useState(false);
-  const reviewedFor = useRef<string | null>(null);
 
-
-  const step = async (opts: { join?: boolean; approve?: boolean; publish?: boolean } = {}) => {
-    // One click: approving a payment request is joining it. Whoever approved is part of the quorum (the
-    // first m to approve), and their signer approves automatically, but only if its own review of the
-    // proposal matches the terms in the request exactly.
-    const { summary: current, view: next } = await continuePayment(ctx, sid, { join: joined || opts.join, approve: approved || opts.approve, publish: opts.publish });
+  // Approving a payment request is joining it: whoever approved is in the quorum (the first m to
+  // approve), and their wallet approves the proposal by itself, but only if it matches the request exactly.
+  const step = async (opts: { publish?: boolean } = {}) => {
+    const { summary: current, view: next } = await continuePayment(ctx, sid, opts);
     setSummary(current);
-    if (!next) {
-      setError(null);
-      return null;
-    }
-    setView(next);
+    if (next) setView(next);
     setError(null);
-    if (next.proposal && next.receipt && reviewedFor.current !== next.proposal && next.mine.revealed && !next.mine.approved) {
-      reviewedFor.current = next.proposal;
-      try {
-        setReview(await reviewTerms(ctx, next));
-      } catch (e) {
-        setReview(null);
-        setError(`This payment failed the safety review and must not be approved: ${e instanceof Error ? e.message : String(e)}`);
-      }
-    }
     return next;
   };
 
@@ -71,11 +50,10 @@ export function PaymentCard({ ctx, vault, sid, onBack, onOpen }: { ctx: VaultCtx
     },
     2500,
     view?.phase !== "published" && view?.phase !== "cancelled" && summary?.phase !== "cancelled",
-    [joined, approved],
   );
   useEffect(() => { void step().catch((e) => setError(e instanceof Error ? e.message : String(e))); /* eslint-disable-next-line */ }, []);
 
-  const act = async (opts: { join?: boolean; approve?: boolean; publish?: boolean }, on?: () => void) => {
+  const act = async (opts: { publish?: boolean }, on?: () => void) => {
     setBusy(true);
     try {
       on?.();
@@ -104,8 +82,10 @@ export function PaymentCard({ ctx, vault, sid, onBack, onOpen }: { ctx: VaultCtx
       if (!deposit) throw new Error("the deposit for this payment is missing");
       // Members who held the last attempt up are left out of the next one, so they cannot do it twice.
       const exclude = new Set<number>(summary.request?.terms.exclude ?? []);
-      if (view) for (const slot of stalledSlots(ctx, view)) if (slot !== ctx.slot) exclude.add(slot);
-      for (const slot of blamed) if (slot !== ctx.slot) exclude.add(slot);
+      if (summary.request) {
+        if (view) for (const slot of stalledSlots(ctx, view)) if (slot !== ctx.slot) exclude.add(slot);
+        for (const slot of blamed) if (slot !== ctx.slot) exclude.add(slot);
+      }
       await cancelSweep(ctx, sid);
       const { pid, link } = await createPaymentRequest(ctx, { deposit, recipient: summary.recipient, amountMicro: summary.amountMicro, feeMicro: summary.feeMicro, requireReceipt: summary.request?.terms.requireReceipt === true, exclude: [...exclude] });
       void link;
@@ -182,18 +162,12 @@ export function PaymentCard({ ctx, vault, sid, onBack, onOpen }: { ctx: VaultCtx
           <Card className="space-y-2 p-4">
             <p className="font-semibold text-[var(--tari-text)]">Send this to the recipient</p>
             <p className="text-xs text-zinc-500">They open it in their own wallet to confirm the address is theirs. Until they do, nobody can approve.</p>
-            <div className="flex items-center gap-2 rounded-xl border p-2.5" style={{ borderColor: "var(--tari-border)" }}>
-              <input readOnly value={recipientLinkFor(sid)!} className="min-w-0 flex-1 truncate bg-transparent font-mono text-[11px] text-zinc-500 outline-none" onFocus={(e) => e.currentTarget.select()} />
-              <CopyButton text={recipientLinkFor(sid)!} />
-            </div>
+            <LinkBox value={recipientLinkFor(sid)!} />
           </Card>
         )}
         {needsPeople && <Card className="space-y-2 p-4">
           <p className="text-xs font-semibold tracking-wider text-zinc-500 uppercase">Invite members to this payment</p>
-          <div className="flex items-center gap-2 rounded-xl border p-2.5" style={{ borderColor: "var(--tari-border)" }}>
-            <input readOnly value={linkUrl(window.location.origin, { t: "sweep", vid: vault.vid, sid })} className="min-w-0 flex-1 truncate bg-transparent font-mono text-[11px] text-zinc-500 outline-none" onFocus={(e) => e.currentTarget.select()} />
-            <CopyButton text={linkUrl(window.location.origin, { t: "sweep", vid: vault.vid, sid })} />
-          </div>
+          <LinkBox value={linkUrl(window.location.origin, { t: "sweep", vid: vault.vid, sid })} />
         </Card>}
       </div>
     );
@@ -208,7 +182,9 @@ export function PaymentCard({ ctx, vault, sid, onBack, onOpen }: { ctx: VaultCtx
   const shareLink = linkUrl(window.location.origin, { t: "sweep", vid: vault.vid, sid });
   const cancelled = view.phase === "cancelled";
   const canCancel = !cancelled && !view.finalTx && view.phase !== "published";
-  const stale = !cancelled && isSigner && view.mine.committed && !view.live && !view.mine.signed && view.phase !== "published";
+  // Every payment this wallet makes is a request; a bare signing session gets no approval from here.
+  const unrequested = !summary?.request && !cancelled && !view.finalTx && view.phase !== "published";
+  const stale = !unrequested && !cancelled && isSigner && view.mine.committed && !view.live && !view.mine.signed && view.phase !== "published";
 
   return (
     <div className="space-y-5">
@@ -223,7 +199,7 @@ export function PaymentCard({ ctx, vault, sid, onBack, onOpen }: { ctx: VaultCtx
       {error && <Note tone="danger">{error}</Note>}
       {cancelled && <Note tone="warn">This payment was cancelled. Nothing was sent and the funds are still in the vault.</Note>}
 
-      <ol className="space-y-2">
+      {!unrequested && <ol className="space-y-2">
         {!t.receiptWaived && (
           <>
             <Step done={view.phase !== "collecting"} active={view.phase === "collecting"}>Approvers join ({view.commits.filter(Boolean).length} of {signerCount})</Step>
@@ -236,7 +212,7 @@ export function PaymentCard({ ctx, vault, sid, onBack, onOpen }: { ctx: VaultCtx
         <Step done={view.partials.every(Boolean)} active={view.phase === "signing"}>Signing ({view.partials.filter(Boolean).length} of {signerCount})</Step>
         <Step done={!!view.finalTx} active={view.phase === "assembling"}>Transaction assembled</Step>
         <Step done={view.phase === "published"} active={view.phase === "ready"}>Sent to the network</Step>
-      </ol>
+      </ol>}
 
       {stale && (
         <Note tone="warn">
@@ -248,7 +224,7 @@ export function PaymentCard({ ctx, vault, sid, onBack, onOpen }: { ctx: VaultCtx
           Start this payment again
         </Button>
       )}
-      {!stale && (stalled.length > 0 || blamed.length > 0) && (
+      {!stale && !unrequested && (stalled.length > 0 || blamed.length > 0) && (
         <div className="space-y-2">
           <Note tone="warn">
             {blamed.length > 0
@@ -260,10 +236,10 @@ export function PaymentCard({ ctx, vault, sid, onBack, onOpen }: { ctx: VaultCtx
         </div>
       )}
 
-      {isSigner && !cancelled && !view.mine.committed && view.phase === "collecting" && !summary?.request && (
+      {unrequested && (
         <div className="space-y-2">
-          <Note>You are one of the approvers. Joining starts signing; nothing is approved until you review and approve below.</Note>
-          <Button loading={busy} onClick={() => void act({ join: true }, () => setJoined(true))}>Join this payment</Button>
+          <Note tone="warn">This payment was not made as a payment request (an older version made it, or someone wrote it to the vault's server by hand), so this wallet does not approve it. Start it again to approve it the usual way: this one is cancelled and the funds stay in the vault.</Note>
+          <Button loading={busy} onClick={() => void redo()}>Start this payment again</Button>
         </div>
       )}
       {isSigner && view.mine.committed && view.live && view.phase !== "published" && !view.mine.approved && view.phase !== "review" && (
@@ -274,32 +250,6 @@ export function PaymentCard({ ctx, vault, sid, onBack, onOpen }: { ctx: VaultCtx
         </Note>
       )}
 
-      {view.phase === "review" && isSigner && view.live && !view.mine.approved && !summary?.request && (
-        <Card className="space-y-3 p-4">
-          <p className="flex items-center gap-2 font-semibold text-[var(--tari-text)]"><ShieldAlert size={16} /> Check before you approve</p>
-          {review ? (
-            <>
-              <dl className="space-y-1.5 text-sm">
-                <Row k="Pay to" v={review.recipient} mono />
-                <Row k="Amount" v={`${formatMicro(BigInt(review.amountMicro))} tXTM`} />
-                <Row k="Fee" v={`${formatMicro(BigInt(review.feeMicro))} tXTM`} />
-              </dl>
-              {review.recipient !== t.recipient || BigInt(review.amountMicro) !== t.amountMicro ? (
-                <Note tone="danger">These details differ from what was requested. Do not approve.</Note>
-              ) : (
-                <Note>Confirm these match what you agreed with the others (read the address aloud if needed). The recipient has confirmed this address with their own wallet.</Note>
-              )}
-              <Button
-                loading={busy}
-                disabled={review.recipient !== t.recipient || BigInt(review.amountMicro) !== t.amountMicro}
-                onClick={() => void act({ approve: true }, () => setApproved(true))}
-              >
-                <CheckCircle2 size={15} /> Approve this payment
-              </Button>
-            </>
-          ) : <Note>Checking the payment…</Note>}
-        </Card>
-      )}
       {view.mine.approved && view.phase !== "published" && view.phase !== "ready" && <Note>You approved. Waiting for the rest.</Note>}
 
       {view.phase === "ready" && (
@@ -325,18 +275,12 @@ export function PaymentCard({ ctx, vault, sid, onBack, onOpen }: { ctx: VaultCtx
         <Card className="space-y-2 p-4">
           <p className="font-semibold text-[var(--tari-text)]">Send this to the recipient</p>
           <p className="text-xs text-zinc-500">They open it in their own wallet to confirm the address is theirs. Until they do, nobody can approve.</p>
-          <div className="flex items-center gap-2 rounded-xl border p-2.5" style={{ borderColor: "var(--tari-border)" }}>
-            <input readOnly value={recipientLink} className="min-w-0 flex-1 truncate bg-transparent font-mono text-[11px] text-zinc-500 outline-none" onFocus={(e) => e.currentTarget.select()} />
-            <CopyButton text={recipientLink} />
-          </div>
+          <LinkBox value={recipientLink} />
         </Card>
       )}
-      {!cancelled && view.phase !== "published" && <Card className="space-y-2 p-4">
+      {!cancelled && !unrequested && view.phase !== "published" && <Card className="space-y-2 p-4">
         <p className="text-xs font-semibold tracking-wider text-zinc-500 uppercase">Invite approvers to this payment</p>
-        <div className="flex items-center gap-2 rounded-xl border p-2.5" style={{ borderColor: "var(--tari-border)" }}>
-          <input readOnly value={shareLink} className="min-w-0 flex-1 truncate bg-transparent font-mono text-[11px] text-zinc-500 outline-none" onFocus={(e) => e.currentTarget.select()} />
-          <CopyButton text={shareLink} />
-        </div>
+        <LinkBox value={shareLink} />
         <p className="text-[11px] text-zinc-500">Safe to share with other vault members: it holds no secrets. They still need to unlock their own vault.</p>
       </Card>}
       {canCancel && (
@@ -356,15 +300,6 @@ function Back({ onBack, badge }: { onBack: () => void; badge?: React.ReactNode }
       <button onClick={onBack} className="rounded-full p-1.5 text-zinc-500 hover:text-[var(--tari-text)]" aria-label="Back"><ArrowLeft size={16} /></button>
       <h2 className="flex-1 text-lg font-bold text-[var(--tari-text)]">Payment</h2>
       {badge ?? <Badge tone="slate">…</Badge>}
-    </div>
-  );
-}
-
-function Row({ k, v, mono }: { k: string; v: string; mono?: boolean }) {
-  return (
-    <div className="flex items-start justify-between gap-4">
-      <dt className="shrink-0 text-zinc-500">{k}</dt>
-      <dd className={`text-right text-[var(--tari-text)] ${mono ? "break-all font-mono text-xs" : ""}`}>{v}</dd>
     </div>
   );
 }

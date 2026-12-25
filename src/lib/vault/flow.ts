@@ -766,7 +766,6 @@ async function advanceLocked(ctx: VaultCtx, sid: string, opts: AdvanceOptions): 
     return view;
   }
   const dep = await depositFor(ctx, view);
-  const slotOf = (position: number) => ctx.setup.members[view!.terms.quorum[position]].slot;
   const pos = view.myPosition;
 
   // My saved round for this payment (another visit, another tab). The saved copy is what counts: the
