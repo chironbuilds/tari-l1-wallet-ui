@@ -753,6 +753,13 @@ async function spentFromChain() {
   check("spent scan: the spent deposit, and any copy of its record, is no longer counted", n === 1 && book.deposits.length === 1 && book.deposits[0].id === live.id, book.deposits.map((d) => d.id).join(","));
   const other = await flow.readBook({ ...ctxFor(g, evil, 2, 3), spent: spentSet() });
   check("spent scan: it is this browser's finding only; another browser still counts it until its own scan", other.deposits.length === 2);
+  // A deposit a payment uses is not counted, so the scan does not watch it: the vault's own payment spending
+  // it must not be reported as a counted deposit already spent.
+  const rcpt = new wasm.WasmWallet("esmeralda");
+  await flow.createPaymentRequest(ctx, { deposit: book.deposits[0], recipient: rcpt.getAddress().toBase58(), amountMicro: 1_000_000n, feeMicro: 1000n });
+  const byOutput2 = await flow.depositsByOutput(ctx);
+  check("spent scan: a deposit a payment uses is not watched", !byOutput2.has(H(live.outputJson)) && byOutput2.size === 0, [...byOutput2.keys()].join(","));
+  check("spent scan: so its payment being mined marks nothing", flow.markSpentFromChain(ctx, byOutput2, [H(live.outputJson)]) === 0);
 }
 
 async function refusedSends() {

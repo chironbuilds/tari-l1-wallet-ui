@@ -1406,7 +1406,12 @@ export async function recoverFromChain(ctx: VaultCtx, hashes: string[], fetchOut
 /** The output hash of every deposit this wallet counts (for a chain scan to watch), with the records naming it. */
 export async function depositsByOutput(ctx: VaultCtx): Promise<Map<string, string[]>> {
   const out = new Map<string, string[]>();
-  for (const d of (await readBook(ctx)).deposits) {
+  const book = await readBook(ctx);
+  // A deposit a payment (not cancelled) uses is not counted in the balance, and the vault's own payment
+  // spending it is normal: watching it would report it as a counted deposit already spent.
+  const used = new Set(book.payments.filter((p) => p.phase !== "cancelled").map((p) => p.depositId));
+  for (const d of book.deposits) {
+    if (used.has(d.id)) continue;
     let hash: string;
     try { hash = ctx.wasm.vaultOutputHash(ctx.network, d.outputJson); } catch { continue; }
     out.set(hash, [...(out.get(hash) ?? []), d.id]);
