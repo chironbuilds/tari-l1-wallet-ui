@@ -169,6 +169,7 @@ export function Segmented<T extends string>({
 }) {
   return (
     <div
+      role="group"
       className={cn(
         "items-center gap-1 border border-[var(--tari-border)] bg-[var(--tari-bg-input)] p-1",
         wrap ? "rounded-2xl" : "rounded-full",
@@ -179,6 +180,8 @@ export function Segmented<T extends string>({
       {options.map((o) => (
         <button
           key={o.value}
+          type="button"
+          aria-pressed={value === o.value}
           onClick={() => onChange(o.value)}
           className={cn(
             "rounded-full py-1.5 text-xs font-semibold whitespace-nowrap transition-all",

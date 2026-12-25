@@ -107,7 +107,7 @@ export function PaymentCard({ ctx, vault, sid, onBack }: { ctx: VaultCtx; vault:
       if (view) for (const slot of stalledSlots(ctx, view)) if (slot !== ctx.slot) exclude.add(slot);
       for (const slot of blamed) if (slot !== ctx.slot) exclude.add(slot);
       await cancelSweep(ctx, sid);
-      const { pid, link } = await createPaymentRequest(ctx, { deposit, recipient: summary.recipient, amountMicro: summary.amountMicro, feeMicro: summary.feeMicro, exclude: [...exclude] });
+      const { pid, link } = await createPaymentRequest(ctx, { deposit, recipient: summary.recipient, amountMicro: summary.amountMicro, feeMicro: summary.feeMicro, requireReceipt: summary.request?.terms.requireReceipt === true, exclude: [...exclude] });
       void link;
       toast({ tone: "success", title: "Payment started again", message: exclude.size ? `${exclude.size} member${exclude.size === 1 ? "" : "s"} who did not respond will be left out. Approve it again to get it moving.` : "Approve it again to get it moving." });
       onBack();
