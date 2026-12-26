@@ -141,7 +141,7 @@ function List({ vaults, setView, refresh }: { vaults: StoredVault[]; setView: (v
               size="sm"
               variant="ghost"
               onClick={() => {
-                if (window.confirm(`Remove "${v.label}" from this browser? Nothing is lost: open the vault link again with the same wallet to come back.`)) {
+                if (window.confirm(`Remove "${v.label}" from this list? Nothing is deleted from the vault: open its link again with the same wallet to come back.${v.threshold ? " Your share of its key stays in this browser. Clearing this site's data deletes it, so keep your backup file." : ""}`)) {
                   removeVault(v.vid);
                   refresh();
                 }

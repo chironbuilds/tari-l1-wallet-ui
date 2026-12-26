@@ -179,6 +179,70 @@ export async function postDeposit(relay: VaultRelay, token: string, deposit: Omi
   return full;
 }
 
+/** Deposits this member is funding whose records are not on the mailbox yet. Kept in this browser, sealed (shares.ts). */
+export interface FundingStore {
+  list(): Promise<Deposit[]>;
+  save(d: Deposit): Promise<void>;
+  remove(id: string): Promise<void>;
+}
+
+const FUNDING_KEEP_MS = 30 * 24 * 3600_000;
+
+/**
+ * Sends money to the vault without ever holding the only copy of its record in memory. The record (without it a
+ * vault that has no audit key cannot spend the deposit) is saved before `send` runs. An accepted deposit is posted
+ * at once. After any other outcome the record stays: a lost answer, or a refusal from a second endpoint after a
+ * first one took the transaction, does not prove the money did not move. `settleFundings` posts it once it is mined.
+ */
+export async function fundVault(
+  ctx: VaultCtx,
+  store: FundingStore,
+  built: Omit<Deposit, "id">,
+  send: () => Promise<{ accepted: boolean; result: string }>,
+): Promise<{ status: "recorded" | "unrecorded" | "refused" | "unknown"; detail: string }> {
+  const d: Deposit = { id: randomHex(8), ...built };
+  if (!ctx.setup.record || !depositValid(ctx.wasm, ctx.setup.record, d)) throw new Error("the deposit was not built correctly; nothing was sent");
+  await store.save(d);
+  let out: { accepted: boolean; result: string };
+  try {
+    out = await send();
+  } catch (e) {
+    return { status: "unknown", detail: e instanceof Error ? e.message : String(e) };
+  }
+  if (!out.accepted) return { status: "refused", detail: out.result };
+  try {
+    await ctx.relay.put(`dep/${d.id}`, ctx.token, d);
+  } catch (e) {
+    return { status: "unrecorded", detail: e instanceof Error ? e.message : String(e) };
+  }
+  await store.remove(d.id);
+  return { status: "recorded", detail: "" };
+}
+
+/**
+ * Posts the saved records of deposits that are on the chain, and forgets those the chain has not seen for 30 days.
+ * One that fails is kept for the next run. Returns how many were posted. (`put` is write-once: a record that did
+ * arrive the first time is not written twice.)
+ */
+export async function settleFundings(ctx: VaultCtx, store: FundingStore): Promise<number> {
+  let n = 0;
+  for (const d of await store.list()) {
+    try {
+      const mined = await depositMined(ctx, d);
+      if (mined) {
+        await ctx.relay.put(`dep/${d.id}`, ctx.token, d);
+        await store.remove(d.id);
+        n++;
+      } else if (mined === false && Date.now() - d.fundedAt > FUNDING_KEEP_MS) {
+        await store.remove(d.id);
+      }
+    } catch {
+      /* kept; tried again on the next run */
+    }
+  }
+  return n;
+}
+
 /**
  * Whether a deposit record is one this vault can spend: the right shape, stored under its own id when `key` is
  * given, and checked by the wasm (the output is under the vault's script and the mask opens its commitment to

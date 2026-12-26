@@ -29,7 +29,7 @@ const D = await imp("dkg");
 const OB = await imp("ootleBoard");
 const DEF = await imp("definition");
 // Each simulated browser has its own storage; swap it in before acting as that member.
-const memoryStorage = () => { const m = new Map(); return { getItem: (k) => m.get(k) ?? null, setItem: (k, v) => m.set(k, String(v)), removeItem: (k) => m.delete(k) }; };
+const memoryStorage = () => { const m = new Map(); return { getItem: (k) => m.get(k) ?? null, setItem: (k, v) => m.set(k, String(v)), removeItem: (k) => m.delete(k), key: (i) => [...m.keys()][i] ?? null, get length() { return m.size; } }; };
 globalThis.localStorage = memoryStorage();
 const MV = await imp("move"), KIT = await imp("kit"), SH = await imp("shares");
 const LK = await imp("links");
@@ -410,6 +410,59 @@ async function asyncPayment(threshold) {
     v2 = out[2].view;
   }
   check(`async (${label}): two tabs of one member at once still sign once`, v2?.phase === "published" && signs.get(a.slot) === 1, `${v2?.phase} ${JSON.stringify([...signs])}`);
+}
+
+// Money sent to a vault is never without its record: it is saved before the send and posted once mined, whatever the
+// network answered.
+async function fundingRecords() {
+  const g = await formGroup(2, 3);
+  const a = g.members[0];
+  const chain = new Set();
+  const base = ctxFor(g, a, 2, 3);
+  const ctx = { ...base, onChain: async (h) => chain.has(h) };
+  const mine = (d) => chain.add(wasm.vaultOutputHash(ctx.network, d.outputJson));
+  const kept = globalThis.localStorage;
+  globalThis.localStorage = memoryStorage();
+  try {
+    const w = new wasm.WasmWallet("esmeralda"), store = () => SH.fundingStore(w, g.vid);
+    const funder = new wasm.WasmWallet("esmeralda");
+    const build = (v) => { const d = JSON.parse(funder.createVaultInput(g.setup.record, BigInt(v))); return { outputJson: d.outputJson, inputMaskHex: d.inputMaskHex, valueMicro: String(v), fundedAt: Date.now() }; };
+    const has = async (d) => (await flow.listDeposits(ctx)).filter((x) => x.outputJson === d.outputJson).length;
+    const ok = build(1_000_000);
+    let savedFirst = 0;
+    const r1 = await flow.fundVault(ctx, store(), ok, async () => { savedFirst = (await store().list()).length; return { accepted: true, result: "ACCEPTED" }; });
+    check("funding: the record is saved before the money is sent, posted on acceptance, then forgotten", savedFirst === 1 && r1.status === "recorded" && (await has(ok)) === 1 && (await store().list()).length === 0, `${savedFirst} ${JSON.stringify(r1)}`);
+    const lost = build(2_000_000);
+    const r2 = await flow.fundVault(ctx, store(), lost, async () => { throw new Error("timeout"); });
+    check("funding: a lost answer keeps the record and shows no deposit yet", r2.status === "unknown" && (await has(lost)) === 0 && (await store().list()).length === 1);
+    check("funding: nothing is posted while the chain has not seen it", (await flow.settleFundings(ctx, store())) === 0 && (await has(lost)) === 0);
+    const other = new wasm.WasmWallet("esmeralda");
+    check("funding: another wallet in this browser cannot read the saved record", (await SH.fundingStore(other, g.vid).list()).length === 0 && !Array.from({ length: localStorage.length }, (_, i) => localStorage.getItem(localStorage.key(i))).some((x) => x.includes(lost.inputMaskHex)));
+    mine(lost);
+    check("funding: once mined it is posted (page reopened), once", (await flow.settleFundings(ctx, store())) === 1 && (await has(lost)) === 1 && (await flow.settleFundings(ctx, store())) === 0 && (await store().list()).length === 0);
+    const refused = build(3_000_000);
+    const r3 = await flow.fundVault(ctx, store(), refused, async () => ({ accepted: false, result: "AlreadyInMempool" }));
+    mine(refused);
+    check("funding: a refusal after the money did move still ends with a record", r3.status === "refused" && (await flow.settleFundings(ctx, store())) === 1 && (await has(refused)) === 1);
+    const down = build(4_000_000);
+    const broken = { ...ctx, relay: { put: async () => { throw new Error("relay down"); } } };
+    const r4 = await flow.fundVault(broken, store(), down, async () => ({ accepted: true, result: "ACCEPTED" }));
+    mine(down);
+    const whileDown = await flow.settleFundings(broken, store());
+    check("funding: the mailbox being down keeps the record until it is back", r4.status === "unrecorded" && whileDown === 0 && (await flow.settleFundings(ctx, store())) === 1 && (await has(down)) === 1);
+    const never = { ...build(5_000_000), fundedAt: Date.now() - 31 * 24 * 3600_000 };
+    await flow.fundVault(ctx, store(), never, async () => { throw new Error("timeout"); });
+    const noNode = { ...ctx, onChain: async () => { throw new Error("no node"); } };
+    await flow.settleFundings(noNode, store());
+    const afterNoNode = (await store().list()).length;
+    await flow.settleFundings(ctx, store());
+    check("funding: an old record is dropped only when the node says it was never mined", afterNoNode === 1 && (await store().list()).length === 0);
+    let sent = false;
+    await expectThrow("funding: a wrongly built deposit is refused before anything is sent", () => flow.fundVault(ctx, store(), { ...build(6_000_000), inputMaskHex: "11".repeat(32) }, async () => { sent = true; return { accepted: true, result: "" }; }));
+    const full = { ...store(), save: async () => { throw new Error("storage full"); } };
+    await expectThrow("funding: if the record cannot be saved, nothing is sent", () => flow.fundVault(ctx, full, build(6_000_000), async () => { sent = true; return { accepted: true, result: "" }; }));
+    check("funding: neither of those sent anything", sent === false);
+  } finally { globalThis.localStorage = kept; }
 }
 
 // A refused send, explained from the chain: this payment already mined, the deposit spent by something
@@ -1008,6 +1061,7 @@ try {
   }
   await refusedSends();
   await forgedDeposits();
+await fundingRecords();
   await forgedSendReports();
   await forgedSessions();
   await gatePin();

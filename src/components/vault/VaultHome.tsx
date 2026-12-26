@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { ArrowLeft, CheckCircle2, Coins, Hourglass, Send, ShieldCheck } from "lucide-react";
 import { useStore, isSpendable } from "../../store";
 import { Badge, Button, Card, CopyButton, Field, TextInput } from "../ui";
@@ -6,7 +6,7 @@ import { useToast } from "../toast";
 import { formatMicro, tariToMicro, truncMiddle } from "../../lib/format";
 import { FEATURES_AND_SCRIPTS_BYTES, broadcastBaseUrl, parseAddress, submitViaMiddleware } from "../../lib/tari";
 import {
-  continuePayment, createPaymentRequest, depositMined, forgetFinishedRounds, joinPayment, postDeposit, depositsByOutput, markSpentFromChain, recordedOutputs, readBook, recoverFromChain, unusedDeposits,
+  continuePayment, createPaymentRequest, depositMined, forgetFinishedRounds, fundVault, joinPayment, settleFundings, depositsByOutput, markSpentFromChain, recordedOutputs, readBook, recoverFromChain, unusedDeposits,
   type Deposit, type PaymentSummary, type RecipientLink, type Setup,
 } from "../../lib/vault/flow";
 import { keepKitDeposits, refreshSetup, wasm, type Unlocked } from "../../lib/vault/runtime";
@@ -14,7 +14,7 @@ import { inviteFor, linkUrl } from "../../lib/vault/links";
 import { rpcFetchOutputJson } from "../../lib/rpc";
 import { PaymentCard } from "./PaymentCard";
 import { createBackup } from "../../lib/vault/backup";
-import { loadShare } from "../../lib/vault/shares";
+import { fundingStore, loadShare } from "../../lib/vault/shares";
 import { loadVaults, saveVault } from "../../lib/vault/storage";
 import { AuditLedger, encodeAuditPackage, type MemberScan } from "./AuditLedger";
 import { LinkBox, Note, Step, usePoll } from "./shared";
@@ -182,9 +182,15 @@ function Ready({ entry, onBack, openSid }: { entry: Unlocked; onBack: () => void
   }, [openSid]);
   const [loaded, setLoaded] = useState(false);
   const [, bump] = useState(0);
+  const settledAt = useRef(0);
 
   usePoll(
     async () => {
+      // Funds sent from here whose record did not reach the vault yet (each check asks the node, so not every poll).
+      if (Date.now() - settledAt.current > 20_000) {
+        settledAt.current = Date.now();
+        await settleFundings(ctx, fundingStore(entry.wallet, vault.vid)).catch(() => 0);
+      }
       const book = await readBook(ctx);
       // Kept in this browser's recovery kit: what a move off the board carries if the board is gone by then.
       void keepKitDeposits(entry, unusedDeposits(book, (p) => p.phase === "published"));
@@ -434,19 +440,21 @@ function Fund({ entry, onDone }: { entry: Unlocked; onDone: () => void }) {
       builder.withAmount(amountMicro);
       builder.withFee(fee);
       const built = JSON.parse(builder.build()) as { transactionJson: string; outputJson: string; inputMaskHex: string };
-      const out = await submitViaMiddleware(broadcastBaseUrl(store.nodeUrl, store.scannerUrl), built.transactionJson);
-      if (!out.accepted) throw new Error(`The network rejected the funding transaction: ${out.result}`);
-      store.spendInputs(picked.map((u) => u.id), 0n, null);
-      try {
-        await postDeposit(entry.relay, entry.token, {
-          outputJson: built.outputJson, inputMaskHex: built.inputMaskHex, valueMicro: amountMicro.toString(), fundedAt: Date.now(),
-        });
-      } catch (e) {
-        // The money is already in the vault; without this record nobody can spend it. Keep the user from losing it.
-        window.prompt("Funds were sent but could not be recorded. Copy this text and keep it safe, then add it again later.", JSON.stringify(built));
-        throw e;
+      const { status, detail } = await fundVault(
+        ctx,
+        fundingStore(entry.wallet, entry.vault.vid),
+        { outputJson: built.outputJson, inputMaskHex: built.inputMaskHex, valueMicro: amountMicro.toString(), fundedAt: Date.now() },
+        () => submitViaMiddleware(broadcastBaseUrl(store.nodeUrl, store.scannerUrl), built.transactionJson),
+      );
+      if (status === "refused") throw new Error(`The network rejected the funding transaction: ${detail}`);
+      if (status === "unknown") {
+        toast({ tone: "error", title: "No answer from the network", message: "The funds may or may not have been sent. If they were, this wallet adds them to the vault once they are mined, while the vault is open in this browser. Check your balance in a few minutes before you try again." });
+        return;
       }
-      toast({ tone: "success", title: "Funds sent to the vault", message: "They become spendable once the network confirms (a few minutes)." });
+      store.spendInputs(picked.map((u) => u.id), 0n, null);
+      toast({ tone: "success", title: "Funds sent to the vault", message: status === "recorded"
+        ? "They become spendable once the network confirms (a few minutes)."
+        : "The vault's server could not be reached to record them. This wallet does that by itself once they are mined: open the vault in this browser again in a few minutes." });
       onDone();
     } catch (e) {
       toast({ tone: "error", title: "Could not fund the vault", message: e instanceof Error ? e.message : String(e) });

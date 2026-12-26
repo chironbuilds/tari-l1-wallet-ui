@@ -4,6 +4,7 @@
 // the vault; the other members are unaffected, but if fewer than m remain, the funds are too.
 import type * as Wasm from "@chironbuilder/tari-l1-wasm";
 import { bytesToB64u, hexToBytes, importSecretKey, open, seal } from "./crypto";
+import type { Deposit } from "./flow";
 
 type Wallet = InstanceType<typeof Wasm.WasmWallet>;
 
@@ -90,6 +91,37 @@ export function roundStore(wallet: Wallet, vid: string, slot: number) {
     },
     async remove(sid: string): Promise<void> {
       localStorage.removeItem(name(sid));
+    },
+  };
+}
+
+// Funding sent to a vault whose deposit record is not on the mailbox yet (flow.ts `FundingStore`). The record holds
+// the only copy of the deposit's mask, so it is saved here, sealed the same way, before the money is sent.
+const FUNDING_PREFIX = "tari-l1-wallet/vault-funding/";
+
+export function fundingStore(wallet: Wallet, vid: string) {
+  const prefix = `${FUNDING_PREFIX}${vid}/`;
+  const aad = (id: string) => `${KIND}-funding|${vid}|${id}`;
+  return {
+    async list(): Promise<Deposit[]> {
+      const names = Array.from({ length: localStorage.length }, (_, i) => localStorage.key(i)).filter((k): k is string => !!k?.startsWith(prefix));
+      if (names.length === 0) return [];
+      const key = await keyFor(wallet, 0);
+      const out: Deposit[] = [];
+      for (const name of names) {
+        try {
+          out.push(await open<Deposit>(key, aad(name.slice(prefix.length)), localStorage.getItem(name) ?? ""));
+        } catch {
+          /* another wallet's, or damaged: left alone */
+        }
+      }
+      return out;
+    },
+    async save(d: Deposit): Promise<void> {
+      localStorage.setItem(prefix + d.id, await seal(await keyFor(wallet, 0), aad(d.id), d));
+    },
+    async remove(id: string): Promise<void> {
+      localStorage.removeItem(prefix + id);
     },
   };
 }
